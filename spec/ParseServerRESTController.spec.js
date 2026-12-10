@@ -130,7 +130,7 @@ describe('ParseServerRESTController', () => {
   });
 
   if (
-    process.env.MONGODB_TOPOLOGY === 'replicaset' ||
+    ['replicaset', 'replset'].includes(process.env.MONGODB_TOPOLOGY) ||
     process.env.PARSE_SERVER_TEST_DB === 'postgres'
   ) {
     describe('transactions', () => {
@@ -162,12 +162,51 @@ describe('ParseServerRESTController', () => {
         const query = new Parse.Query('MyObject');
         const results = await query.find();
         expect(createSpy.calls.count()).toBe(2);
-        for (let i = 0; i + 1 < createSpy.calls.length; i = i + 2) {
+        for (let i = 0; i + 1 < createSpy.calls.count(); i = i + 2) {
           expect(createSpy.calls.argsFor(i)[3]).toBe(
             createSpy.calls.argsFor(i + 1)[3]
           );
         }
         expect(results.map(result => result.get('key')).sort()).toEqual(['value1', 'value2']);
+      });
+
+      it('should run the sub-requests of a transactional batch one after another', async () => {
+        const { sleep } = require('../lib/TestUtils');
+        const myObject = new Parse.Object('MyObject'); // This is important because transaction only works on pre-existing collections
+        await myObject.save();
+        await myObject.destroy();
+        const events = [];
+        Parse.Cloud.beforeSave('MyObject', async req => {
+          events.push(`start ${req.object.get('key')}`);
+          await sleep(100);
+        });
+        Parse.Cloud.afterSave('MyObject', req => {
+          events.push(`end ${req.object.get('key')}`);
+        });
+        const response = await RESTController.request('POST', 'batch', {
+          requests: ['value1', 'value2', 'value3'].map(key => ({
+            method: 'POST',
+            path: '/1/classes/MyObject',
+            body: { key },
+          })),
+          transaction: true,
+        });
+        expect(response.length).toBe(3);
+        const saved = await new Parse.Query('MyObject').find();
+        const keyById = Object.fromEntries(saved.map(object => [object.id, object.get('key')]));
+        expect(response.map(result => keyById[result.success.objectId])).toEqual([
+          'value1',
+          'value2',
+          'value3',
+        ]);
+        expect(events).toEqual([
+          'start value1',
+          'end value1',
+          'start value2',
+          'end value2',
+          'start value3',
+          'end value3',
+        ]);
       });
 
       it('should not save anything when one operation fails in a transaction', async () => {

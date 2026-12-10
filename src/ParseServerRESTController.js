@@ -53,7 +53,7 @@ function ParseServerRESTController(applicationId, router) {
           initialPromise = config.database.createTransactionalSession();
         }
         return initialPromise.then(() => {
-          const promises = data.requests.map(request => {
+          const runRequest = request => {
             return handleRequest(request.method, request.path, request.body, options, config).then(
               response => {
                 if (options.returnStatus) {
@@ -71,8 +71,21 @@ function ParseServerRESTController(applicationId, router) {
                 };
               }
             );
-          });
-          return Promise.all(promises)
+          };
+          // A MongoDB transaction does not support parallel operations. Since driver 7.2 (NODE-7142)
+          // a session marks its transaction as started only when the first command responds, so
+          // parallel first writes all send `startTransaction` and the server rejects all but one.
+          // Run the sub-requests of a transaction one after another, in request order.
+          const runInOrder = async () => {
+            const results = [];
+            for (const request of data.requests) {
+              results.push(await runRequest(request));
+            }
+            return results;
+          };
+          const allResults =
+            data.transaction === true ? runInOrder() : Promise.all(data.requests.map(runRequest));
+          return allResults
             .then(result => {
               if (data.transaction === true) {
                 if (result.find(resultItem => typeof resultItem.error === 'object')) {
@@ -89,8 +102,10 @@ function ParseServerRESTController(applicationId, router) {
               }
             })
             .catch(error => {
+              // Only the rejected list of sub-request results can be retried; rethrow any other error
+              // (for example a commit failure) as it is
               if (
-                error &&
+                Array.isArray(error) &&
                 error.find(
                   errorItem => typeof errorItem.error === 'object' && errorItem.error.code === 251
                 ) &&

@@ -158,7 +158,7 @@ async function handleBatch(router, req) {
     }
 
     return initialPromise.then(() => {
-      const promises = req.body?.requests.map(restRequest => {
+      const runRequest = restRequest => {
         const routablePath = makeRoutablePath(restRequest.path);
 
         // Construct a request that we can send to a handler
@@ -177,9 +177,25 @@ async function handleBatch(router, req) {
             return { error: { code: error.code, error: error.message } };
           }
         );
-      });
+      };
 
-      return Promise.all(promises)
+      // A MongoDB transaction does not support parallel operations. Since driver 7.2 (NODE-7142) a
+      // session marks its transaction as started only when the first command responds, so parallel
+      // first writes all send `startTransaction` and the server rejects all but one. Run the
+      // sub-requests of a transaction one after another, in request order.
+      const runInOrder = async () => {
+        const results = [];
+        for (const restRequest of req.body.requests) {
+          results.push(await runRequest(restRequest));
+        }
+        return results;
+      };
+      const allResults =
+        req.body?.transaction === true
+          ? runInOrder()
+          : Promise.all(req.body?.requests.map(runRequest));
+
+      return allResults
         .then(results => {
           if (req.body?.transaction === true) {
             if (results.find(result => typeof result.error === 'object')) {
