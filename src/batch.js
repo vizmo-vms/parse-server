@@ -63,6 +63,19 @@ function makeBatchRoutingPathFunction(originalUrl, serverURL, publicServerURL) {
   return makeRoutablePath;
 }
 
+// Running the sub-requests of a transactional batch can fail unexpectedly, for example when a
+// sub-request cannot be routed or rejects with a non-Error. Without this the session, and the
+// document locks, would stay open until the server's transaction lifetime limit.
+// Best effort: the original error is the one to report. Only call it before the transaction was
+// committed or aborted; a second abort is unsafe on the Postgres adapter.
+async function abortOpenTransaction(database) {
+  try {
+    await database.abortTransactionalSession();
+  } catch {
+    // There is no session left to abort, or aborting it failed; nothing more can be done here
+  }
+}
+
 // Returns a promise for a {response} object.
 // TODO: pass along auth correctly
 async function handleBatch(router, req) {
@@ -185,8 +198,14 @@ async function handleBatch(router, req) {
       // sub-requests of a transaction one after another, in request order.
       const runInOrder = async () => {
         const results = [];
-        for (const restRequest of req.body.requests) {
-          results.push(await runRequest(restRequest));
+        try {
+          for (const restRequest of req.body.requests) {
+            results.push(await runRequest(restRequest));
+          }
+        } catch (error) {
+          // Unexpected failure (not a failed sub-request): nothing was committed or aborted yet
+          await abortOpenTransaction(req.config.database);
+          throw error;
         }
         return results;
       };
@@ -230,6 +249,7 @@ async function handleBatch(router, req) {
 }
 
 module.exports = {
+  abortOpenTransaction,
   mountOnto,
   makeBatchRoutingPathFunction,
 };

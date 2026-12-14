@@ -1,5 +1,6 @@
 const Config = require('./Config');
 const Auth = require('./Auth');
+const { abortOpenTransaction } = require('./batch');
 import RESTController from 'parse/lib/node/RESTController';
 const Parse = require('parse/node');
 
@@ -78,8 +79,14 @@ function ParseServerRESTController(applicationId, router) {
           // Run the sub-requests of a transaction one after another, in request order.
           const runInOrder = async () => {
             const results = [];
-            for (const request of data.requests) {
-              results.push(await runRequest(request));
+            try {
+              for (const request of data.requests) {
+                results.push(await runRequest(request));
+              }
+            } catch (error) {
+              // Unexpected failure (not a failed sub-request): nothing was committed or aborted yet
+              await abortOpenTransaction(config.database);
+              throw error;
             }
             return results;
           };

@@ -294,6 +294,133 @@ describe('batch', () => {
         ]);
       });
 
+      it('should abort a transaction exactly once when a sub-request fails', async () => {
+        const myObject = new Parse.Object('MyObject'); // This is important because transaction only works on pre-existing collections
+        await myObject.save({ key: 'stringField' });
+        await myObject.destroy();
+        const abortSpy = spyOn(databaseAdapter, 'abortTransactionalSession').and.callThrough();
+        await request({
+          method: 'POST',
+          headers: headers,
+          url: 'http://localhost:8378/1/batch',
+          body: JSON.stringify({
+            requests: [
+              { method: 'POST', path: '/1/classes/MyObject', body: { key: 'value1' } },
+              // Saving a number to a string field should fail
+              { method: 'POST', path: '/1/classes/MyObject', body: { key: 10 } },
+            ],
+            transaction: true,
+          }),
+        }).then(
+          () => fail('expected the batch to fail'),
+          () => {}
+        );
+        expect(abortSpy.calls.count()).toBe(1);
+        expect(await new Parse.Query('MyObject').count({ useMasterKey: true })).toBe(0);
+      });
+
+      // The Postgres adapter has no `client`; these inspect the MongoDB session and its locks
+      describe('transaction cleanup when a sub-request throws', () => {
+        const batchOf = (object, { method, path, body }) => ({
+          requests: [
+            {
+              method: 'PUT',
+              path: `/1/classes/MyObject/${object.id}`,
+              body: { key: 'changed' },
+            },
+            { method, path, body },
+          ],
+          transaction: true,
+        });
+        // A sub-request that matches no route, one whose route matching throws (URIError), and one
+        // that rejects with `undefined` (includeAll on a class that does not exist)
+        const secondRequests = {
+          'matches no route': {
+            method: 'GET',
+            path: '/1/this-route-does-not-exist',
+            expectedStatus: 400,
+            expectedMessage: 'cannot route GET /this-route-does-not-exist',
+          },
+          'has a malformed path': {
+            method: 'PUT',
+            path: '/1/classes/MyObject/%E0%A4%A',
+            expectedStatus: 400,
+          },
+          'rejects with undefined': {
+            method: 'GET',
+            path: '/1/classes/NoSuchClass',
+            body: { includeAll: true },
+            expectedStatus: 500,
+          },
+        };
+
+        let object;
+        let sessions;
+        let abortSpy;
+        beforeEach(async () => {
+          object = new Parse.Object('MyObject');
+          await object.save({ key: 'initial' });
+          abortSpy = spyOn(databaseAdapter, 'abortTransactionalSession').and.callThrough();
+          sessions = [];
+          const create = databaseAdapter.createTransactionalSession.bind(databaseAdapter);
+          spyOn(databaseAdapter, 'createTransactionalSession').and.callFake(async () => {
+            const session = await create();
+            sessions.push(session);
+            return session;
+          });
+        });
+        afterEach(async () => {
+          // Do not let a regression leave locks behind for the following specs
+          for (const session of sessions) {
+            if (session.transaction.isActive) {
+              await session.abortTransaction().catch(() => {});
+            }
+            await session.endSession().catch(() => {});
+          }
+        });
+
+        // An open transaction would hold the document lock and make this write conflict
+        const expectNoOpenTransaction = async () => {
+          expect(sessions.length).toBe(1);
+          expect(sessions[0].transaction.isActive).toBe(false);
+          expect(sessions[0].hasEnded).toBe(true);
+          expect(abortSpy.calls.count()).toBe(1);
+          const concurrent = databaseAdapter.client.startSession();
+          try {
+            concurrent.startTransaction();
+            await databaseAdapter.client
+              .db()
+              .collection(databaseAdapter._collectionPrefix + 'MyObject')
+              .updateOne({ _id: object.id }, { $set: { key: 'other' } }, { session: concurrent });
+          } finally {
+            await concurrent.abortTransaction().catch(() => {});
+            await concurrent.endSession();
+          }
+          await object.fetch();
+          expect(object.get('key')).toBe('initial');
+        };
+
+        for (const [name, second] of Object.entries(secondRequests)) {
+          it_only_db('mongo')(`should abort the transaction when a sub-request ${name}`, async () => {
+            const error = await request({
+              method: 'POST',
+              headers: headers,
+              url: 'http://localhost:8378/1/batch',
+              body: JSON.stringify(batchOf(object, second)),
+            }).then(
+              () => fail('expected the batch to fail'),
+              e => e
+            );
+            // The original error, not an abort error, is what the client gets
+            expect(error.status).toBe(second.expectedStatus);
+            if (second.expectedMessage) {
+              expect(error.data.error).toBe(second.expectedMessage);
+            }
+            await expectNoOpenTransaction();
+          });
+        }
+      });
+
       it('should not save anything when one operation fails in a transaction', async () => {
         const myObject = new Parse.Object('MyObject'); // This is important because transaction only works on pre-existing collections
         await myObject.save({ key: 'stringField' });

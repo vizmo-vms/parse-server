@@ -209,6 +209,54 @@ describe('ParseServerRESTController', () => {
         ]);
       });
 
+      // The Postgres adapter has no transaction state to inspect; this checks the MongoDB session
+      it_only_db('mongo')('should abort the transaction when a sub-request rejects with undefined', async () => {
+        const object = new Parse.Object('MyObject');
+        await object.save({ key: 'initial' });
+        const sessions = [];
+        const create = databaseAdapter.createTransactionalSession.bind(databaseAdapter);
+        spyOn(databaseAdapter, 'createTransactionalSession').and.callFake(async () => {
+          const session = await create();
+          sessions.push(session);
+          return session;
+        });
+        try {
+          // includeAll on a class that does not exist rejects with `undefined`
+          await RESTController.request(
+            'POST',
+            'batch',
+            {
+              requests: [
+                {
+                  method: 'PUT',
+                  path: `/1/classes/MyObject/${object.id}`,
+                  body: { key: 'changed' },
+                },
+                { method: 'GET', path: '/1/classes/NoSuchClass', body: { includeAll: true } },
+              ],
+              transaction: true,
+            },
+            { useMasterKey: true }
+          ).then(
+            () => fail('expected the batch to fail'),
+            () => {}
+          );
+          expect(sessions.length).toBe(1);
+          expect(sessions[0].transaction.isActive).toBe(false);
+          expect(sessions[0].hasEnded).toBe(true);
+        } finally {
+          // Do not let a regression leave locks behind for the following specs
+          for (const session of sessions) {
+            if (session.transaction.isActive) {
+              await session.abortTransaction().catch(() => {});
+            }
+            await session.endSession().catch(() => {});
+          }
+        }
+        await object.fetch();
+        expect(object.get('key')).toBe('initial');
+      });
+
       it('should not save anything when one operation fails in a transaction', async () => {
         const myObject = new Parse.Object('MyObject'); // This is important because transaction only works on pre-existing collections
         await myObject.save({ key: 'stringField' });
