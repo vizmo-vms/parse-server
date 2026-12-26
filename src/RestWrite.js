@@ -11,6 +11,7 @@ var passwordCrypto = require('./password');
 var Parse = require('parse/node');
 var triggers = require('./triggers');
 const util = require('util');
+const crypto = require('crypto');
 import RestQuery from './RestQuery';
 import _ from 'lodash';
 import logger from './logger';
@@ -18,9 +19,214 @@ import { requiredColumns } from './Controllers/SchemaController';
 import { createSanitizedError } from './Error';
 import { applyAuthDataOptimisticLock } from './AuthDataLock';
 import * as InstallationDedup from './InstallationDedup';
+import { operationFromJSON } from './FieldOperations';
 
 // Operations whose result the database computes from the stored value
 const computedOperations = ['Increment', 'Add', 'AddUnique', 'Remove'];
+
+// Operations that write an array
+const arrayOperations = ['Add', 'AddUnique', 'Remove'];
+
+// Array positions that the dot notation keys of a write may skip
+const maxSkippedArrayPositions = 10000;
+
+// A key of the values of an operation that is longer than this is replaced by its digest, which
+// keeps the keys short. Measured for the string values that fill a body of 20 MB: the digests
+// take 0.1 s at this length and less for longer values, and a shorter key is cheaper to keep.
+const maxKeyLength = 1024;
+
+// The entries of an object in the order of their keys, which gives objects with the same
+// entries the same JSON text, in whatever order their keys were written
+const keysInOrder = (key, value) => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map(name => [name, value[name]])
+  );
+};
+
+// Whether two values are the same but for the sign of a zero, which util.isDeepStrictEqual
+// tells apart and the database does not. Looks into plain arrays and plain objects only; any
+// other object is the same as itself alone.
+const sameButForZeroSign = (a, b) => {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(a);
+  if (prototype !== Object.getPrototypeOf(b) || Array.isArray(a) !== Array.isArray(b)) {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    if (prototype !== Array.prototype || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (!sameButForZeroSign(a[i], b[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (prototype !== Object.prototype && prototype !== null) {
+    return false;
+  }
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every(key => Object.hasOwn(b, key) && sameButForZeroSign(a[key], b[key]))
+  );
+};
+
+// The values without the repeated ones, the first of each. The time grows with the size of the
+// values and not with the square of their number: a key finds the earlier value that a value
+// may repeat, which is the first letter of its type and its text for a value that is no object,
+// and its JSON text with the keys in order for an object. The two values then decide, since one
+// text can stand for different values, such as an array of null and an array of a number that
+// is not finite; of such values, only the first is found again. A zero and a negative zero are
+// one value.
+const uniqueValues = values => {
+  const first = new Map();
+  return values.filter(value => {
+    const isObject = value !== null && typeof value === 'object';
+    let key = isObject ? JSON.stringify(value, keysInOrder) : `${(typeof value)[0]}${value}`;
+    if (key.length > maxKeyLength) {
+      // The digest is taken of the UTF-8 form of a key, which is the same for every lone
+      // surrogate, so a key with one is written as a JSON text first, which names it
+      key = `#${crypto.hash('sha256', key.isWellFormed() ? key : JSON.stringify(key), 'base64')}`;
+    }
+    if (!first.has(key)) {
+      first.set(key, value);
+      return true;
+    }
+    const earlier = first.get(key);
+    return !(isObject
+      ? util.isDeepStrictEqual(earlier, value) || sameButForZeroSign(earlier, value)
+      : earlier === value);
+  });
+};
+
+// Leaves each value of an AddUnique of the data once
+const deduplicateAddUnique = data => {
+  for (const value of Object.values(data)) {
+    if (value?.__op === 'AddUnique' && Array.isArray(value.objects)) {
+      try {
+        value.objects = uniqueValues(value.objects);
+      } catch {
+        // The values stay as they are if they cannot be compared, for example if one of them
+        // has no JSON text or is nested deeper than the stack allows
+      }
+    }
+  }
+};
+
+// The deepest level at which the check of the data of a write still enters a value when no
+// depth limit is set. The copy of the data that follows the check gives up far earlier,
+// measured at about 2,600 nested objects and 3,900 nested arrays, and the way down to this
+// level takes about 12 MB.
+const maxCheckedDataDepth = 100000;
+
+// Rejects the data of a write that exceeds a limit of the requestComplexity options, in one
+// pass that ends at the first limit that is exceeded. The data is the first nesting level,
+// and every key and every array element is an entry.
+const validateDataComplexity = (data, config, auth) => {
+  const {
+    dataDepth = -1,
+    dataArrayLength = -1,
+    dataObjectKeys = -1,
+    dataEntries = -1,
+  } = config.requestComplexity || {};
+  if (
+    auth.isMaster ||
+    auth.isMaintenance ||
+    data === null ||
+    typeof data !== 'object' ||
+    (dataDepth === -1 && dataArrayLength === -1 && dataObjectKeys === -1 && dataEntries === -1)
+  ) {
+    return;
+  }
+  const exceeds = (count, limit) => limit !== -1 && count > limit;
+  const reject = message => {
+    throw new Parse.Error(Parse.Error.OBJECT_TOO_LARGE, message);
+  };
+  // The values from the data down to the one whose children are visited, each with its keys
+  // and the position of its next key
+  const path = [];
+  const pathKeys = [];
+  const pathPositions = [];
+  const onPath = new Set();
+  let entries = 0;
+  const enter = value => {
+    const isArray = Array.isArray(value);
+    const keys = isArray ? value : Object.keys(value);
+    if (isArray && exceeds(keys.length, dataArrayLength)) {
+      reject(
+        `Number of array elements (${keys.length}) exceeds maximum allowed (${dataArrayLength})`
+      );
+    }
+    if (!isArray && exceeds(keys.length, dataObjectKeys)) {
+      reject(`Number of object keys (${keys.length}) exceeds maximum allowed (${dataObjectKeys})`);
+    }
+    entries += keys.length;
+    if (exceeds(entries, dataEntries)) {
+      reject(`Number of keys and array elements exceeds maximum allowed (${dataEntries})`);
+    }
+    path.push(value);
+    pathKeys.push(keys);
+    pathPositions.push(0);
+    onPath.add(value);
+  };
+  enter(data);
+  while (path.length > 0) {
+    const last = path.length - 1;
+    const value = path[last];
+    const keys = pathKeys[last];
+    if (pathPositions[last] === keys.length) {
+      onPath.delete(path.pop());
+      pathKeys.pop();
+      pathPositions.pop();
+      continue;
+    }
+    const key = keys[pathPositions[last]++];
+    const child = keys === value ? key : value[key];
+    if (child === null || typeof child !== 'object') {
+      continue;
+    }
+    // Data that contains itself has no end and cannot be written, which a later step finds
+    if (onPath.has(child)) {
+      return;
+    }
+    if (exceeds(path.length + 1, dataDepth)) {
+      reject(`Data nesting depth exceeds maximum allowed depth of ${dataDepth}`);
+    }
+    if (dataDepth !== -1 || path.length < maxCheckedDataDepth) {
+      enter(child);
+    }
+  }
+};
+
+// What the routines of a trigger object know of its write: the keys that the request
+// writes with an array operation, whether the write has its response, and whether a key
+// that skips too many array positions is rejected
+const triggerObjects = new WeakMap();
+
+// For an object that reads through a trigger object, such as one that inherits from it
+const noWrite = { arrayKeys: new Set(), written: false, rejects: false };
+
+// Error of a write whose dot notation keys skip more array positions
+class SkippedArrayPositionsError extends Parse.Error {
+  constructor(key) {
+    super(
+      Parse.Error.INVALID_KEY_NAME,
+      `Dot notation key skips too many array positions: ${JSON.stringify(key)}.`
+    );
+  }
+}
 
 // query and data are both provided in REST API format. So data
 // types are encoded by plain old objects.
@@ -49,6 +255,9 @@ function RestWrite(config, auth, className, query, data, originalData, context, 
   if (action) {
     this.runOptions.action = action;
   }
+
+  // Before anything reads or copies the data
+  validateDataComplexity(data, config, auth);
 
   if (!query) {
     if (this.config.allowCustomObjectId) {
@@ -79,6 +288,8 @@ function RestWrite(config, auth, className, query, data, originalData, context, 
   // copy
   this.query = structuredClone(query);
   this.data = structuredClone(data);
+  // An AddUnique adds each of its values once, also to a new object and in the response
+  deduplicateAddUnique(this.data);
   // The client's dot notation keys and computed operations, before triggers change the data
   this.requestOperations = Object.keys(this.data)
     .filter(key => key.includes('.') || computedOperations.includes(this.data[key]?.__op))
@@ -126,6 +337,9 @@ RestWrite.prototype.execute = function () {
       return this.validateAuthData();
     })
     .then(() => {
+      return this.dropLoginFields();
+    })
+    .then(() => {
       return this.checkRestrictedFields();
     })
     .then(() => {
@@ -166,6 +380,9 @@ RestWrite.prototype.execute = function () {
       return this.runDatabaseOperation();
     })
     .then(() => {
+      return this.clearRoleCacheIfNeeded();
+    })
+    .then(() => {
       return this.createSessionTokenIfNeeded();
     })
     .then(() => {
@@ -176,6 +393,9 @@ RestWrite.prototype.execute = function () {
     })
     .then(() => {
       return this.cleanUserAuthData();
+    })
+    .then(() => {
+      return this.filterUnreadableFieldsInLoginResponse();
     })
     .then(() => {
       return this.filterUnreadableFieldsInResponse();
@@ -278,27 +498,9 @@ RestWrite.prototype.resolveFileUrls = async function () {
   this.fileUrls = Object.assign(this.fileUrls || Object.create(null), files);
 };
 
-// Returns a copy of the data with the resolved URLs added to file pointers.
+// Returns a copy of the data, prepared for the Parse objects that are built from it.
 RestWrite.prototype.cloneWithFileUrls = function (object) {
-  const data = structuredClone(object);
-  if (!this.fileUrls) {
-    return data;
-  }
-  const addUrls = value => {
-    if (!value || typeof value !== 'object') {
-      return;
-    }
-    if (value.__type === 'File') {
-      const file = typeof value.name === 'string' && this.fileUrls[value.name];
-      if (!value.url && file) {
-        value.url = file.url;
-      }
-      return;
-    }
-    Object.values(value).forEach(addUrls);
-  };
-  addUrls(data);
-  return data;
+  return prepareForParseObjects(structuredClone(object), this.fileUrls);
 };
 
 // Runs any beforeSave triggers against this operation.
@@ -315,7 +517,8 @@ RestWrite.prototype.runBeforeSaveTrigger = function () {
     return Promise.resolve();
   }
 
-  const { originalObject, updatedObject } = this.buildParseObjects();
+  const { originalObject, updatedObject } = this.buildParseObjects({ copyStoredValues: true });
+  extendRevertToDotNotationKeys(updatedObject);
   const identifier = updatedObject._getStateIdentifier();
   const stateController = Parse.CoreManager.getObjectStateController();
   const [pending] = stateController.getPendingOps(identifier);
@@ -366,6 +569,8 @@ RestWrite.prototype.runBeforeSaveTrigger = function () {
     })
     .then(response => {
       if (response && response.object) {
+        // The trigger can add values to an AddUnique
+        deduplicateAddUnique(response.object);
         this.storage.fieldsChangedByTrigger = _.reduce(
           response.object,
           (result, value, key) => {
@@ -423,7 +628,8 @@ RestWrite.prototype.runBeforeLoginTrigger = async function (userData) {
 };
 
 RestWrite.prototype.setRequiredFieldsIfNeeded = function () {
-  if (this.data) {
+  // A login with auth data creates no object that takes default values or needs required fields
+  if (this.data && !this.storage.loginResponse) {
     return this.validSchemaController.getAllClasses().then(allClasses => {
       const schema = allClasses.find(oneClass => oneClass.className === this.className);
       const setRequiredFieldIfNeeded = (fieldName, setDefault) => {
@@ -705,6 +911,7 @@ RestWrite.prototype.handleAuthData = async function (authData) {
           response: userResult,
           location: this.location(),
         };
+        this.storage.loginResponse = true;
         // Run beforeLogin hook before storing any updates
         // to authData on the db; changes to userResult
         // will be ignored.
@@ -795,6 +1002,15 @@ RestWrite.prototype.handleAuthData = async function (authData) {
   }
 };
 
+// A login with auth data stores only the auth data of the request, which handleAuthData has
+// done. The other fields of the request are dropped, so that no later step validates them,
+// adds them to the schema or passes them to a trigger or to LiveQuery.
+RestWrite.prototype.dropLoginFields = function () {
+  if (this.storage.loginResponse) {
+    this.data = { objectId: this.data.objectId, authData: this.data.authData };
+  }
+};
+
 // Rejects internal fields in client-supplied data
 RestWrite.prototype.checkInternalFields = function () {
   if (this.auth.isMaster || this.auth.isMaintenance) {
@@ -823,7 +1039,8 @@ RestWrite.prototype.checkRestrictedFields = async function () {
 
 // Validates the create or update class-level permission before schema validation
 RestWrite.prototype.validateWritePermission = async function () {
-  if (this.auth.isMaster || this.auth.isMaintenance) {
+  // A login with auth data creates no object, so it needs no create permission
+  if (this.storage.loginResponse || this.auth.isMaster || this.auth.isMaintenance) {
     return;
   }
   const schemaController = await this.config.database.loadSchema();
@@ -910,8 +1127,13 @@ RestWrite.prototype.transformUser = async function () {
 
       if (this.query) {
         this.storage['clearSessions'] = true;
-        // Generate a new session only if the user requested
-        if (!this.auth.isMaster && !this.auth.isMaintenance) {
+        // Generate a new session only for the user's own password change
+        if (
+          !this.auth.isMaster &&
+          !this.auth.isMaintenance &&
+          this.auth.user &&
+          this.auth.user.id === this.query.objectId
+        ) {
           this.storage['generateNewSession'] = true;
         }
       }
@@ -1756,16 +1978,20 @@ RestWrite.prototype.expandFilesForExistingObjects = async function () {
   }
 };
 
+// Clears the role cache only after a role write succeeded, so that a rejected role write cannot clear the cache
+RestWrite.prototype.clearRoleCacheIfNeeded = function () {
+  if (this.className !== '_Role') {
+    return;
+  }
+  this.config.cacheController.role.clear();
+  if (this.config.liveQueryController) {
+    this.config.liveQueryController.clearCachedRoles(this.auth.user);
+  }
+};
+
 RestWrite.prototype.runDatabaseOperation = function () {
   if (this.response) {
     return;
-  }
-
-  if (this.className === '_Role') {
-    this.config.cacheController.role.clear();
-    if (this.config.liveQueryController) {
-      this.config.liveQueryController.clearCachedRoles(this.auth.user);
-    }
   }
 
   if (this.className === '_User' && this.query && this.auth.isUnauthenticated()) {
@@ -2070,14 +2296,30 @@ RestWrite.prototype.objectId = function () {
 
 // Returns a copy of the data and delete bad keys (_auth_data, _hashed_password...)
 RestWrite.prototype.sanitizedData = function () {
+  // The SDK decodes an operation as data, so the operations of the fields are built here
+  let operations;
   const data = Object.keys(this.data).reduce((data, key) => {
+    const value = data[key];
     // Regexp comes from Parse.Object.prototype.validate
     if (!/^[A-Za-z][0-9A-Za-z_]*$/.test(key)) {
       delete data[key];
+    } else if (value !== null && typeof value === 'object' && typeof value.__op === 'string') {
+      operations ||= {};
+      operations[key] = operationFromJSON(value);
+      data[key] = null;
     }
     return data;
   }, this.cloneWithFileUrls(this.data));
-  return Parse._decode(undefined, data);
+  const decoded = Parse._decode(undefined, data);
+  if (operations) {
+    for (const key of Object.keys(operations)) {
+      // The SDK leaves out the keys that it does not set
+      if (hasOwn(decoded, key)) {
+        decoded[key] = operations[key];
+      }
+    }
+  }
+  return decoded;
 };
 
 // A raw view of the object's fields (stored values overlaid with whole-field
@@ -2100,6 +2342,43 @@ const prohibitedDotNotationKey = key =>
     Parse.Error.INVALID_KEY_NAME,
     `Prohibited dot notation key in request data: ${JSON.stringify(key)}.`
   );
+
+// Values the SDK decodes to a Parse object
+const decodesToObject = value =>
+  (value.__type === 'Pointer' || value.__type === 'Object') && !!value.className;
+
+const removeDotNotationKeys = object => {
+  for (const key of Object.keys(object)) {
+    if (key.includes('.')) {
+      delete object[key];
+    }
+  }
+};
+
+// Removes the dot notation keys of pointers and objects, which the SDK would set as
+// paths, and adds the resolved URLs to file pointers
+const prepareForParseObjects = (data, fileUrls) => {
+  if (!data || typeof data !== 'object') {
+    return data;
+  }
+  if (data.__type === 'File') {
+    const file = typeof data.name === 'string' && fileUrls?.[data.name];
+    if (!data.url && file) {
+      data.url = file.url;
+    }
+  }
+  if (decodesToObject(data)) {
+    removeDotNotationKeys(data);
+    // The SDK sets the keys of a class name that is an object as fields
+    if (typeof data.className === 'object') {
+      removeDotNotationKeys(data.className);
+    }
+  }
+  for (const child of Object.values(data)) {
+    prepareForParseObjects(child, fileUrls);
+  }
+  return data;
+};
 
 // Values the SDK decodes to an instance rather than a plain object: an operation or a
 // typed value
@@ -2157,10 +2436,22 @@ const writtenContainer = value => {
   return value;
 };
 
+// The array positions that a dot notation key can skip at most: those that its indexes,
+// and the length that it sets, skip in an empty array
+const skippableArrayPositions = (segments, value) => {
+  const length = value?.__op === 'Increment' ? value.amount : value;
+  let positions = 0;
+  for (let depth = 1; depth < segments.length; depth++) {
+    positions += Utils.skippedArrayPositions([], segments[depth], length);
+  }
+  return positions;
+};
+
 // Rejects a dot notation key that the SDK would apply through a prototype member of
 // the stored object (the trigger object is built from it before the other fields of
 // this request are applied), of the object as written by this request, or of a value
-// another key of this request writes above it.
+// another key of this request writes above it. Rejects the keys that skip too many
+// positions of the arrays in the trigger object.
 RestWrite.prototype.validateDotNotationKeys = function () {
   const keys = Object.keys(this.data);
   const keySet = new Set(keys);
@@ -2182,6 +2473,8 @@ RestWrite.prototype.validateDotNotationKeys = function () {
     }
     return false;
   };
+  // The positions that the keys of each field can skip at most
+  const positions = new Map();
   for (const key of keys) {
     if (key.indexOf('.') < 0) {
       continue;
@@ -2190,11 +2483,57 @@ RestWrite.prototype.validateDotNotationKeys = function () {
     if (roots.some(root => descendsIntoPrototype(root, segments)) || writtenAbove(segments)) {
       throw prohibitedDotNotationKey(key);
     }
+    const skippable = skippableArrayPositions(segments, this.data[key]);
+    if (skippable > 0) {
+      positions.set(segments[0], (positions.get(segments[0]) ?? 0) + skippable);
+    }
+  }
+  const tooMany = fields =>
+    fields.reduce((sum, field) => sum + positions.get(field), 0) > maxSkippedArrayPositions;
+  const fields = [...positions.keys()];
+  if (tooMany(fields) && this.rejectsSkippedPositions() && tooMany(this.fieldsWithArray(fields))) {
+    // The trigger object counts the positions that the keys do skip
+    try {
+      const { updatedObject } = this.buildParseObjects();
+      updatedObject._handleSaveResponse({}, 200);
+    } catch (error) {
+      if (error instanceof SkippedArrayPositionsError) {
+        throw error;
+      }
+    }
   }
 };
 
+// The fields in which the trigger object can hold an array: stored, or written by the request
+RestWrite.prototype.fieldsWithArray = function (fields) {
+  const written = new Set(
+    Object.keys(this.data)
+      .filter(
+        key => arrayOperations.includes(this.data[key]?.__op) || Utils.containsArray(this.data[key])
+      )
+      .map(key => key.split('.')[0])
+  );
+  return fields.filter(
+    field => written.has(field) || Utils.containsArray(this.originalData?.[field])
+  );
+};
+
+// Whether the write rejects a key that skips too many array positions
+RestWrite.prototype.rejectsSkippedPositions = function () {
+  if (this.response) {
+    return false;
+  }
+  const hasTrigger = type =>
+    triggers.triggerExists(this.className, type, this.config.applicationId);
+  return (
+    hasTrigger(triggers.Types.beforeSave) ||
+    hasTrigger(triggers.Types.afterSave) ||
+    this.config.liveQueryController.hasLiveQuery(this.className)
+  );
+};
+
 // Returns an updated copy of the object
-RestWrite.prototype.buildParseObjects = function () {
+RestWrite.prototype.buildParseObjects = function ({ copyStoredValues = false } = {}) {
   const extraData = { className: this.className, objectId: this.query?.objectId };
   let originalObject;
   if (this.query && this.query.objectId) {
@@ -2213,45 +2552,23 @@ RestWrite.prototype.buildParseObjects = function () {
   if (isRoleAfterSave && this.data.name && !readOnlyAttributes.includes('name')) {
     readOnlyAttributes.push('name');
   }
-  if (!this.originalData) {
+  if (!this.originalData && readOnlyAttributes.length > 0) {
+    const values = {};
     for (const attribute of readOnlyAttributes) {
-      extraData[attribute] = this.data[attribute];
+      values[attribute] = this.data[attribute];
     }
+    Object.assign(extraData, prepareForParseObjects(structuredClone(values)));
   }
   const updatedObject = triggers.inflate(extraData, this.originalData);
-  const pointerRoot = this._dotNotationFieldRoot();
-  Object.keys(this.data).reduce(function (data, key) {
-    if (key.indexOf('.') > 0) {
-      // Null and undefined are set at their own dot notation path, like an operation
-      if (data[key] == null || typeof data[key].__op === 'string') {
-        // A dot notation key that removes a pointer's object ID would leave the
-        // pointer unserializable and break the trigger object, so skip it.
-        if (!readOnlyAttributes.includes(key) && !targetsPointerId(pointerRoot, key)) {
-          // The SDK key name rules apply to top-level fields only
-          updatedObject.set(key, data[key], { ignoreValidation: true });
-        }
-      } else {
-        // subdocument key with dot notation { 'x.y': v } => { 'x': { 'y' : v } })
-        const splittedKey = key.split('.');
-        const parentProp = splittedKey[0];
-        let parentVal = updatedObject.get(parentProp);
-        if (typeof parentVal !== 'object') {
-          parentVal = {};
-        }
-        let currentObject = parentVal;
-        for (let i = 1; i < splittedKey.length - 1; i++) {
-          if (typeof currentObject[splittedKey[i]] === 'undefined') {
-            currentObject[splittedKey[i]] = {};
-          }
-          currentObject = currentObject[splittedKey[i]];
-        }
-        currentObject[splittedKey[splittedKey.length - 1]] = data[key];
-        updatedObject.set(parentProp, parentVal);
-      }
-      delete data[key];
-    }
-    return data;
-  }, this.cloneWithFileUrls(this.data));
+  useLinearTimeRoutines(updatedObject);
+  triggerObjects.set(updatedObject, {
+    arrayKeys: new Set(
+      Object.keys(this.data).filter(key => arrayOperations.includes(this.data[key]?.__op))
+    ),
+    written: !!this.response,
+    rejects: this.rejectsSkippedPositions(),
+  });
+  this._setDotNotationKeys(updatedObject, readOnlyAttributes, copyStoredValues);
 
   const sanitized = this.sanitizedData();
   for (const attribute of readOnlyAttributes) {
@@ -2259,6 +2576,102 @@ RestWrite.prototype.buildParseObjects = function () {
   }
   updatedObject.set(sanitized);
   return { updatedObject, originalObject };
+};
+
+// Sets the dot notation keys of the request on the trigger object. The keys are
+// collected and set at once, as each call makes the SDK estimate all attributes.
+RestWrite.prototype._setDotNotationKeys = function (
+  updatedObject,
+  readOnlyAttributes,
+  copyStoredValues
+) {
+  const dotNotationKeys = Object.keys(this.data).filter(key => key.indexOf('.') > 0);
+  if (dotNotationKeys.length === 0) {
+    return;
+  }
+  const pointerRoot = this._dotNotationFieldRoot();
+  const data = this.cloneWithFileUrls(this.data);
+  const fieldOf = key => key.slice(0, key.indexOf('.'));
+  // Null and undefined are set at their own dot notation path, like an operation
+  const isOperation = key => data[key] == null || typeof data[key].__op === 'string';
+  const lastSubdocumentKey = new Map();
+  dotNotationKeys.forEach((key, position) => {
+    if (!isOperation(key)) {
+      lastSubdocumentKey.set(fieldOf(key), position);
+    }
+  });
+  // The fields that get a subdocument, as estimated at the current key
+  const subdocuments = Object.create(null);
+  if (lastSubdocumentKey.size > 0) {
+    const attributes = updatedObject.attributes;
+    for (const field of lastSubdocumentKey.keys()) {
+      if (field in attributes) {
+        subdocuments[field] = attributes[field];
+      }
+    }
+  }
+  const copies = new Set();
+  const extended = new Set();
+  const write = triggerObjects.get(updatedObject);
+  const growth = newGrowth(write);
+  // Operations before and after the first subdocument key of their field
+  const operationsBefore = {};
+  const operationsAfter = {};
+  dotNotationKeys.forEach((key, position) => {
+    const field = fieldOf(key);
+    if (isOperation(key)) {
+      // A dot notation key that removes a pointer's object ID would leave the
+      // pointer unserializable and break the trigger object, so skip it.
+      if (readOnlyAttributes.includes(key) || targetsPointerId(pointerRoot, key)) {
+        return;
+      }
+      (extended.has(field) ? operationsAfter : operationsBefore)[key] = data[key];
+      // A subdocument includes the operations that precede one of its keys
+      if (position < lastSubdocumentKey.get(field)) {
+        const operation =
+          data[key] == null ? new Parse.Op.Set(data[key]) : operationFromJSON(data[key]);
+        if (operation) {
+          applyToEstimate(subdocuments, key, operation, copies, {
+            growth,
+            arrayKeys: write.arrayKeys,
+            writtenAsWhole: copyStoredValues,
+          });
+        }
+      }
+      return;
+    }
+    // subdocument key with dot notation { 'x.y': v } => { 'x': { 'y' : v } })
+    if (!extended.has(field)) {
+      let parentVal = subdocuments[field];
+      if (typeof parentVal !== 'object') {
+        parentVal = {};
+      } else if (copyStoredValues && parentVal === updatedObject._getServerData()[field]) {
+        // A copy, so that a revert restores the stored value
+        parentVal = copyStoredValue(parentVal);
+      }
+      subdocuments[field] = parentVal;
+      extended.add(field);
+    }
+    setInSubdocument(subdocuments[field], key, data[key], growth, copies);
+    // The SDK holds an ACL as its own type once it is set
+    if (field === 'ACL' && !(subdocuments.ACL instanceof Parse.ACL)) {
+      subdocuments.ACL = new Parse.ACL(subdocuments.ACL);
+    }
+  });
+  // The SDK key name rules apply to top-level fields only
+  if (Object.keys(operationsBefore).length > 0) {
+    updatedObject.set(operationsBefore, { ignoreValidation: true });
+  }
+  if (extended.size > 0) {
+    const fields = {};
+    for (const field of extended) {
+      fields[field] = subdocuments[field];
+    }
+    updatedObject.set(fields);
+  }
+  if (Object.keys(operationsAfter).length > 0) {
+    updatedObject.set(operationsAfter, { ignoreValidation: true });
+  }
 };
 
 RestWrite.prototype.cleanUserAuthData = function () {
@@ -2275,6 +2688,27 @@ RestWrite.prototype.cleanUserAuthData = function () {
       }
     }
   }
+};
+
+// Returns the user of a login with auth data as the user can read it
+RestWrite.prototype.filterUnreadableFieldsInLoginResponse = async function () {
+  if (!this.storage.loginResponse || this.storage.responseFromTrigger) {
+    return;
+  }
+  if (this.auth.isMaster || this.auth.isMaintenance) {
+    return;
+  }
+  const user = await this.config.userController.getUserAsSelf(
+    this.config,
+    this.auth,
+    { objectId: this.objectId() },
+    { installationId: this.auth.installationId, context: this.context }
+  );
+  const issued = this.storage.issuedSessionToken;
+  if (issued) {
+    user.sessionToken = issued;
+  }
+  this.response.response = user;
 };
 
 // Strips protected fields from the write response when protectedFieldsSaveResponseExempt is false.
@@ -2305,6 +2739,301 @@ RestWrite.prototype.filterProtectedFieldsInResponse = async function () {
       delete this.response.response[key];
     }
   }
+};
+
+// Copies a stored value whose in-place change the SDK would save
+const copyStoredValue = value => {
+  if (Array.isArray(value)) {
+    return [...value];
+  }
+  if (value instanceof Parse.GeoPoint) {
+    return new Parse.GeoPoint(value.latitude, value.longitude);
+  }
+  if (value instanceof Parse.Polygon) {
+    return new Parse.Polygon(value.coordinates);
+  }
+  if (value instanceof Parse.ACL) {
+    return new Parse.ACL(value.toJSON());
+  }
+  if (value !== null && Object.getPrototypeOf(value) === Object.prototype) {
+    return { ...value };
+  }
+  return value;
+};
+
+// Also reverts the dot notation keys beneath a reverted field
+const extendRevertToDotNotationKeys = object => {
+  const revert = object.revert;
+  Object.defineProperty(object, 'revert', {
+    configurable: true,
+    writable: true,
+    value: function (...keys) {
+      const stateController = Parse.CoreManager.getObjectStateController();
+      const pendingOps = stateController.getPendingOps(this._getStateIdentifier());
+      const beneath = Object.keys(pendingOps[pendingOps.length - 1]).filter(path =>
+        keys.some(key => typeof key === 'string' && path.startsWith(`${key}.`))
+      );
+      return revert.call(this, ...keys, ...beneath);
+    },
+  });
+};
+
+const keysSkippedInEstimate = ['__proto__', 'constructor', 'prototype'];
+
+// A counter of the array positions that the keys of a trigger object skip
+const newGrowth = ({ written, rejects }) => ({ skipped: 0, written, rejects });
+
+// Counts the array positions that setting the key skips. Returns whether the key can be
+// set: too many positions are an error where the write can be rejected, and leave the
+// key out elsewhere.
+const countSkippedPositions = (container, key, value, growth, dotNotationKey) => {
+  const skipped = Utils.skippedArrayPositions(container, key, value);
+  if (growth.skipped + skipped > maxSkippedArrayPositions) {
+    if (growth.rejects) {
+      throw new SkippedArrayPositionsError(dotNotationKey);
+    }
+    return false;
+  }
+  growth.skipped += skipped;
+  return true;
+};
+
+// Sets the key of a container in the trigger object, if it can be set
+const setInContainer = (container, key, value, growth, dotNotationKey) => {
+  const settable = countSkippedPositions(container, key, value, growth, dotNotationKey);
+  if (settable) {
+    container[key] = value;
+  }
+  return settable;
+};
+
+// Sets a dot notation key of any depth in the subdocument of its field, as the database does. The
+// containers in between are copied once, so that a stored value is never changed in place, and
+// only own keys are followed, so that no key reaches a prototype.
+const setInSubdocument = (subdocument, dotNotationKey, value, growth, copies) => {
+  const path = dotNotationKey.split('.').slice(1);
+  if (path.length > 1 && path.some(segment => keysSkippedInEstimate.includes(segment))) {
+    return;
+  }
+  let container = subdocument;
+  for (const segment of path.slice(0, -1)) {
+    if (segment === 'length' && Array.isArray(container)) {
+      // No key can continue after the length of an array: the database rejects the write
+      countSkippedPositions(container, segment, value, growth, dotNotationKey);
+      return;
+    }
+    const nested = hasOwn(container, segment) ? container[segment] : undefined;
+    if (!copies.has(nested)) {
+      const isObject = nested !== null && typeof nested === 'object';
+      const copy = Array.isArray(nested) ? [...nested] : isObject ? { ...nested } : {};
+      if (!setInContainer(container, segment, copy, growth, dotNotationKey)) {
+        return;
+      }
+      copies.add(copy);
+    }
+    container = container[segment];
+  }
+  setInContainer(container, path[path.length - 1], value, growth, dotNotationKey);
+};
+
+// Applies an operation the way the SDK estimates the attributes, except that a container
+// is copied once instead of once per operation beneath it, and that a missing container
+// is an array for a number only where the request writes an array: in a subdocument
+// that is written as a whole, and at a key with an array operation
+const applyToEstimate = (
+  attributes,
+  key,
+  operation,
+  copies,
+  { object, growth, arrayKeys, writtenAsWhole }
+) => {
+  const path = key.split('.');
+  if (path.some(segment => keysSkippedInEstimate.includes(segment))) {
+    return;
+  }
+  if (operation instanceof Parse.Op.Relation) {
+    if (object?.id) {
+      attributes[key] = operation.applyTo(attributes[key], object, key);
+    }
+    return;
+  }
+  let container = attributes;
+  for (let depth = 0; depth < path.length - 1; depth++) {
+    const segment = path[depth];
+    if (!(segment in container)) {
+      const isArray =
+        !isNaN(path[depth + 1]) &&
+        (writtenAsWhole || arrayKeys.has(path.slice(0, depth + 1).join('.')));
+      const created = isArray ? [] : Object.create(null);
+      if (!setInContainer(container, segment, created, growth, key)) {
+        return;
+      }
+    } else if (!copies.has(container[segment])) {
+      container[segment] = Array.isArray(container[segment])
+        ? [...container[segment]]
+        : { ...container[segment] };
+      copies.add(container[segment]);
+    }
+    container = container[segment];
+  }
+  const last = path[path.length - 1];
+  let value;
+  try {
+    value = operation.applyTo(container[last]);
+  } catch (error) {
+    // After the write, an operation that cannot be applied is left out of the estimate
+    if (growth.written) {
+      return;
+    }
+    throw error;
+  }
+  setInContainer(container, last, value, growth, key);
+};
+
+// The attribute estimate of the SDK
+function estimateAttributes() {
+  const controller = Parse.CoreManager.getObjectStateController();
+  const identifier = this._getStateIdentifier();
+  const serverData = controller.getServerData(identifier);
+  const attributes = Object.create(null);
+  for (const key in serverData) {
+    attributes[key] = serverData[key];
+  }
+  const copies = new Set();
+  const write = triggerObjects.get(this) ?? noWrite;
+  const state = { object: this, growth: newGrowth(write), arrayKeys: write.arrayKeys };
+  for (const operations of controller.getPendingOps(identifier)) {
+    for (const key of Object.keys(operations)) {
+      applyToEstimate(attributes, key, operations[key], copies, state);
+    }
+  }
+  return Object.freeze(attributes);
+}
+
+// The save data of the SDK, looking up the fields with a dot notation operation once
+// instead of once per changed field
+function getSaveJSON() {
+  const pending = this._getPendingOps();
+  const dirtyObjects = this._getDirtyObjectAttributes();
+  const fieldsWithOperation = new Set();
+  for (const operations of pending) {
+    for (const key in operations) {
+      if (key.includes('.')) {
+        fieldsWithOperation.add(key.split('.')[0]);
+      }
+    }
+  }
+  const json = {};
+  for (const key in dirtyObjects) {
+    if (!fieldsWithOperation.has(key)) {
+      json[key] = new Parse.Op.Set(dirtyObjects[key]).toJSON();
+    }
+  }
+  for (const key in pending[0]) {
+    json[key] = pending[0][key].toJSON();
+  }
+  return json;
+}
+
+// Creates the missing containers of a change that the SDK sets at a dot notation key as
+// objects, and counts the array positions that the change skips. Returns whether the
+// change can be set.
+const prepareChange = (data, key, value, growth) => {
+  const path = key.split('.');
+  if (path.length === 1 || path.some(segment => keysSkippedInEstimate.includes(segment))) {
+    return true;
+  }
+  let container = data;
+  for (let depth = 0; depth < path.length - 1; depth++) {
+    const segment = path[depth];
+    if (
+      !(segment in container) &&
+      !setInContainer(container, segment, Object.create(null), growth, key)
+    ) {
+      return false;
+    }
+    container = container[segment];
+  }
+  return (
+    value === undefined ||
+    countSkippedPositions(container, path[path.length - 1], value, growth, key)
+  );
+};
+
+// Whether the SDK identifies the state of the object; in single instance mode by the
+// ID and the class name
+const isStateOf = (object, identifier) => {
+  const own = object._getStateIdentifier();
+  return (
+    identifier === own ||
+    (own !== object && identifier.id === own.id && identifier.className === own.className)
+  );
+};
+
+// The save response handling of the SDK, estimating the attributes once instead of
+// once per returned field, and preparing the data for each change that the SDK sets
+function handleSaveResponse(response, status) {
+  let attributes;
+  Object.defineProperty(this, 'attributes', {
+    configurable: true,
+    get: () => (attributes ??= estimateAttributes.call(this)),
+  });
+  const controller = Parse.CoreManager.getObjectStateController();
+  const commitServerChanges = (identifier, changes) => {
+    // The changes of other objects are left to the SDK
+    if (!isStateOf(this, identifier)) {
+      return controller.commitServerChanges(identifier, changes);
+    }
+    const growth = newGrowth(triggerObjects.get(this) ?? noWrite);
+    // One change at a time, as a change can replace the container of a later one
+    for (const key of Object.keys(changes)) {
+      if (prepareChange(controller.getServerData(identifier), key, changes[key], growth)) {
+        controller.commitServerChanges(identifier, { [key]: changes[key] });
+      }
+    }
+  };
+  // The other methods run on the controller itself
+  const prepared = new Proxy(
+    {},
+    {
+      get: (_, name) => {
+        if (name === 'commitServerChanges') {
+          return commitServerChanges;
+        }
+        const value = controller[name];
+        return typeof value === 'function' ? value.bind(controller) : value;
+      },
+    }
+  );
+  try {
+    Parse.CoreManager.setObjectStateController(prepared);
+    Object.getPrototypeOf(this)._handleSaveResponse.call(this, response, status);
+  } finally {
+    // A controller that was set in the meantime stays
+    if (Parse.CoreManager.getObjectStateController() === prepared) {
+      Parse.CoreManager.setObjectStateController(controller);
+    }
+    Object.defineProperty(this, 'attributes', { configurable: true, get: estimateAttributes });
+  }
+}
+
+// A new instance of a trigger object, which has its pending operations, with its routines
+function newInstance() {
+  const instance = this.constructor.prototype.newInstance.call(this);
+  useLinearTimeRoutines(instance);
+  triggerObjects.set(instance, triggerObjects.get(this) ?? noWrite);
+  return instance;
+}
+
+// Replaces SDK routines of a trigger object: those whose time grows with the square of
+// the number of keys, and the one that gives a new instance its pending operations
+const useLinearTimeRoutines = object => {
+  Object.defineProperties(object, {
+    attributes: { configurable: true, get: estimateAttributes },
+    _getSaveJSON: { configurable: true, writable: true, value: getSaveJSON },
+    _handleSaveResponse: { configurable: true, writable: true, value: handleSaveResponse },
+    newInstance: { configurable: true, writable: true, value: newInstance },
+  });
 };
 
 const hasOwn = (object, key) =>
@@ -2431,10 +3160,10 @@ const appliedToEmpty = value => {
   switch (value?.__op) {
     case 'Increment':
       return value.amount;
+    // The values of the request, those of an AddUnique as deduplicateAddUnique left them
     case 'Add':
-      return value.objects;
     case 'AddUnique':
-      return _.uniqWith(value.objects, util.isDeepStrictEqual);
+      return value.objects;
     case 'Remove':
       return [];
     default:
@@ -2470,7 +3199,12 @@ RestWrite.prototype._setRequestPaths = function (response) {
     }
     let container = response;
     for (const segment of segments.slice(0, -1)) {
-      if (!hasOwn(container, segment) || !isContainer(container[segment])) {
+      // An array is a value of another key of the request, and no parent of this key
+      if (
+        !hasOwn(container, segment) ||
+        !isContainer(container[segment]) ||
+        Array.isArray(container[segment])
+      ) {
         container[segment] = {};
       }
       container = container[segment];

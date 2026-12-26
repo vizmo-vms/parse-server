@@ -42,6 +42,59 @@ describe('miscellaneous', () => {
 
     expect(triggerTime).toBe(2);
   });
+  it('sets dot notation keys of any depth in the trigger objects and keeps their siblings', async () => {
+    const stored = { b: { c: 0, keep: 1 }, list: [{ n: 0, keep: 2 }], keep: 3 };
+    const object = await new Parse.Object('GameScore').save({ a: stored });
+    const seen = {};
+    const record = name => req => {
+      seen[name] = { object: req.object.get('a'), original: req.original.get('a') };
+    };
+    Parse.Cloud.beforeSave('GameScore', record('beforeSave'));
+    Parse.Cloud.afterSave('GameScore', record('afterSave'));
+    await request({
+      method: 'PUT',
+      url: `${Parse.serverURL}/classes/GameScore/${object.id}`,
+      headers: headers,
+      body: JSON.stringify({ 'a.b.c': 1, 'a.b.d.e': 2, 'a.list.0.n': 4, 'a.new.x.y': 5 }),
+    });
+    const expected = {
+      b: { c: 1, keep: 1, d: { e: 2 } },
+      list: [{ n: 4, keep: 2 }],
+      keep: 3,
+      new: { x: { y: 5 } },
+    };
+    for (const name of ['beforeSave', 'afterSave']) {
+      expect(seen[name].object).withContext(name).toEqual(expected);
+      expect(seen[name].original).withContext(name).toEqual(stored);
+    }
+    expect((await new Parse.Query('GameScore').get(object.id)).get('a')).toEqual(expected);
+  });
+  it('restores the stored value when beforeSave reverts a field with a deeply nested key', async () => {
+    const stored = { b: { c: 0, keep: 1 } };
+    const object = await new Parse.Object('GameScore').save({ a: stored });
+    Parse.Cloud.beforeSave('GameScore', req => {
+      req.object.revert('a');
+      expect(req.object.get('a')).toEqual(stored);
+    });
+    await request({
+      method: 'PUT',
+      url: `${Parse.serverURL}/classes/GameScore/${object.id}`,
+      headers: headers,
+      body: JSON.stringify({ 'a.b.c': 1, 'a.b.d.e': 2 }),
+    });
+    expect((await new Parse.Query('GameScore').get(object.id)).get('a')).toEqual(stored);
+  });
+  it('does not reach a prototype through a deeply nested key', async () => {
+    Parse.Cloud.beforeSave('GameScore', () => {});
+    await request({
+      method: 'POST',
+      url: `${Parse.serverURL}/classes/GameScore`,
+      headers: headers,
+      body: JSON.stringify({ 'a.constructor.polluted': 1, 'a.toString.polluted': 1 }),
+    }).catch(e => e);
+    expect(Object.polluted).toBeUndefined();
+    expect(Object.prototype.toString.polluted).toBeUndefined();
+  });
   it('db contains document after successful save', async () => {
     const obj = new Parse.Object('TestObject');
     obj.set('foo', 'bar');

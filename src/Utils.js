@@ -405,18 +405,37 @@ class Utils {
    * @returns {Boolean} True if a match was found, false otherwise.
    */
   static objectContainsKeyValue(obj, key, value) {
-    const isMatch = (a, b) => (typeof a === 'string' && new RegExp(b).test(a)) || a === b;
-    const isKeyMatch = k => isMatch(k, key);
-    const isValueMatch = v => isMatch(v, value);
+    // Compile a pattern on its first use instead of for every key and value; unlike `test`, `search`
+    // ignores the position that a regular expression with the flag `g` keeps
+    const matcher = pattern => {
+      let regExp;
+      return a =>
+        (typeof a === 'string' && a.search((regExp ??= new RegExp(pattern))) >= 0) || a === pattern;
+    };
+    const isKeyMatch = matcher(key);
+    const isValueMatch = matcher(value);
+    // The keys of an array are its indexes, which a pattern of only letters and `_` cannot match
+    const ignoreIndexes = typeof key === 'string' && /^[a-z_]+$/i.test(key);
     const stack = [obj];
-    const seen = new WeakSet();
+    // Recorded objects are not scanned again, so that the scan ends if data contains itself and stays
+    // short if data contains an object many times, for example from a GraphQL variable. Only about
+    // one object per 64 scanned items is recorded, as a record of all takes longer than the scan.
+    const seen = new Set();
+    let scannedSinceRecord = 0;
     while (stack.length > 0) {
       const current = stack.pop();
       if (seen.has(current)) {
         continue;
       }
-      seen.add(current);
-      for (const [k, v] of Object.entries(current)) {
+      const isList = ignoreIndexes && Array.isArray(current);
+      const items = isList ? Object.values(current) : Object.keys(current);
+      scannedSinceRecord += items.length + 1;
+      if (scannedSinceRecord >= 64) {
+        seen.add(current);
+        scannedSinceRecord = 0;
+      }
+      for (const item of items) {
+        const [k, v] = isList ? [undefined, item] : [item, current[item]];
         if (key !== undefined && value === undefined && isKeyMatch(k)) {
           return true;
         } else if (key === undefined && value !== undefined && isValueMatch(v)) {
@@ -608,6 +627,98 @@ class Utils {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * @function memoizeAsync
+   * @description Wraps an async function so that it runs once per argument; later
+   * calls with the same argument get the same result. Arguments are compared like
+   * the keys of a `Map`, so an object matches only itself. A failed call is not
+   * kept, so the next call with that argument runs the function again. Results are
+   * never evicted and are kept for as long as the returned function is referenced,
+   * so use the returned function in a short-lived scope, such as a single request.
+   * @param {Function} fn The async function to wrap; it takes one argument.
+   * @returns {Function} A function that returns a promise of the result of `fn`.
+   */
+  static memoizeAsync(fn) {
+    const results = new Map();
+    return arg => {
+      if (!results.has(arg)) {
+        results.set(
+          arg,
+          new Promise(resolve => resolve(fn(arg))).catch(error => {
+            results.delete(arg);
+            throw error;
+          })
+        );
+      }
+      return results.get(arg);
+    };
+  }
+
+  /**
+   * @function isArrayIndex
+   * @description Checks whether a key is the index of an array element as JavaScript
+   * defines it: a string that holds an integer from 0 to 4294967294 in its shortest
+   * decimal form. Setting such a key on an array can extend the array. Other
+   * number-like strings, such as `'05'`, `'-1'` or `'1e3'`, name a property of an
+   * array, not one of its elements.
+   * @param {any} key The key to check.
+   * @returns {boolean} Whether the key is an array index.
+   */
+  static isArrayIndex(key) {
+    return typeof key === 'string' && /^(0|[1-9]\d{0,9})$/.test(key) && Number(key) < 4294967295;
+  }
+
+  /**
+   * @function skippedArrayPositions
+   * @description Returns the number of array positions that setting a key on a container
+   * skips: the positions between the end of an array and the index that the key sets, or
+   * the positions that the key `length` adds. Returns 0 if the container is not an array
+   * or if the key does not extend it.
+   * @param {any} container The container on which the key is set.
+   * @param {string} key The key to set.
+   * @param {any} [value] The value to set, which the key `length` uses.
+   * @returns {number} The number of skipped positions.
+   */
+  static skippedArrayPositions(container, key, value) {
+    if (!Array.isArray(container)) {
+      return 0;
+    }
+    let end = 0;
+    if (Utils.isArrayIndex(key)) {
+      end = Number(key);
+    } else if (key === 'length') {
+      try {
+        end = Number(value);
+      } catch {
+        // Not a number
+      }
+    }
+    return end > container.length ? end - container.length : 0;
+  }
+
+  /**
+   * @function containsArray
+   * @description Checks whether a value is an array or contains an array at any depth.
+   * The value is plain data without circular references, such as parsed JSON.
+   * @param {any} value The value to check.
+   * @returns {boolean} Whether the value is or contains an array.
+   */
+  static containsArray(value) {
+    const values = [value];
+    while (values.length > 0) {
+      const current = values.pop();
+      if (Array.isArray(current)) {
+        return true;
+      }
+      if (current !== null && typeof current === 'object') {
+        for (const child of Object.values(current)) {
+          values.push(child);
+        }
+      }
+    }
+    return false;
   }
 }
 

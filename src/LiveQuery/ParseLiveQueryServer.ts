@@ -5,7 +5,7 @@ import { Client } from './Client';
 import { ParseWebSocketServer } from './ParseWebSocketServer';
 // @ts-ignore
 import logger from '../logger';
-import RequestSchema from './RequestSchema';
+import RequestSchema, { uniqueItemsError } from './RequestSchema';
 import { matchesQuery, queryHash } from './QueryTools';
 import { ParsePubSub } from './ParsePubSub';
 import SchemaController from '../Controllers/SchemaController';
@@ -25,7 +25,10 @@ import { LRUCache as LRU } from 'lru-cache';
 import UserRouter from '../Routers/UsersRouter';
 import DatabaseController from '../Controllers/DatabaseController';
 import { enforceRoleSecurity } from '../SharedRest';
+import RestQuery from '../RestQuery';
 import { isDeepStrictEqual } from 'util';
+// Keeps the SDK from building an operation out of the data of an object
+import '../FieldOperations';
 
 
 type SubscriptionRemovalReason =
@@ -61,11 +64,14 @@ class ParseLiveQueryServer {
   subscriber: any;
   authCache: any;
   cacheController: any;
+  // userId -> last auth data read of the user
+  authDataQueue: Map<string, Promise<any>>;
 
   constructor(server: any, config: any = {}, parseServerConfig: any = {}) {
     this.server = server;
     this.clients = new Map();
     this.subscriptions = new Map();
+    this.authDataQueue = new Map();
     this.config = config;
 
     config.appId = config.appId || Parse.applicationId;
@@ -217,6 +223,8 @@ class ParseLiveQueryServer {
       return;
     }
 
+    // One auth data read per user and event
+    const authDataReads = new Map();
     for (const subscription of classSubscriptions.values()) {
       let isSubscriptionMatched;
       try {
@@ -234,6 +242,10 @@ class ParseLiveQueryServer {
           continue;
         }
         requestIds.forEach(async requestId => {
+          // The subscription that the event is checked with; the event is dropped if the client
+          // replaces or removes it in the meantime
+          const subscriptionInfo = client.getSubscriptionInfo(requestId);
+          const replaced = () => client.getSubscriptionInfo(requestId) !== subscriptionInfo;
           // Deep-clone shared object so each concurrent callback works on its own copy
           let localDeletedParseObject = JSON.parse(JSON.stringify(deletedParseObject));
           const acl = message.currentParseObject.getACL();
@@ -255,9 +267,12 @@ class ParseLiveQueryServer {
             if (!isMatched) {
               return null;
             }
+            if (replaced()) {
+              return;
+            }
             res = {
               event: 'delete',
-              sessionToken: client.sessionToken,
+              sessionToken: subscriptionInfo?.sessionToken || client.sessionToken,
               object: localDeletedParseObject,
               clients: this.clients.size,
               subscriptions: this.subscriptions.size,
@@ -267,7 +282,7 @@ class ParseLiveQueryServer {
             };
             const trigger = getTrigger(className, 'afterEvent', Parse.applicationId);
             if (trigger) {
-              const auth = await this.getAuthFromClient(client, requestId);
+              const { auth } = await this.getAuthForSessionToken(res.sessionToken);
               if (auth && auth.user) {
                 res.user = auth.user;
               }
@@ -289,12 +304,18 @@ class ParseLiveQueryServer {
               client,
               requestId,
               op,
-              subscription.query
+              subscription.query,
+              authDataReads
             );
+            if (replaced()) {
+              return;
+            }
             client.pushDelete(requestId, res.object);
           } catch (e) {
             const error = resolveError(e);
-            Client.pushError(client.parseWebSocket, error.code, error.message, false, requestId);
+            if (!replaced()) {
+              Client.pushError(client.parseWebSocket, error.code, error.message, false, requestId);
+            }
             logger.error(
               `Failed running afterLiveQueryEvent on class ${className} for event ${res.event} with:\n Error: ` +
                 JSON.stringify(error)
@@ -325,6 +346,26 @@ class ParseLiveQueryServer {
       logger.debug('Can not find subscriptions under this class ' + className);
       return;
     }
+    // One auth data read per user and event
+    const authDataReads = new Map();
+    // A value that is nested too deeply to compare counts as changed
+    const changed = (field: string) => {
+      try {
+        return !isDeepStrictEqual(currentParseObject[field], originalParseObject[field]);
+      } catch {
+        return true;
+      }
+    };
+    // Whether the save changed a field that a pointer permission for reading names
+    const pointerPermissionChanged =
+      !!originalParseObject &&
+      [
+        classLevelPermissions?.readUserFields,
+        classLevelPermissions?.find?.pointerFields,
+        classLevelPermissions?.get?.pointerFields,
+      ]
+        .flatMap(fields => (Array.isArray(fields) ? fields : []))
+        .some(changed);
     for (const subscription of classSubscriptions.values()) {
       let isOriginalSubscriptionMatched;
       let isCurrentSubscriptionMatched;
@@ -347,6 +388,10 @@ class ParseLiveQueryServer {
           continue;
         }
         requestIds.forEach(async requestId => {
+          // The subscription that the event is checked with; the event is dropped if the client
+          // replaces or removes it in the meantime
+          const subscriptionInfo = client.getSubscriptionInfo(requestId);
+          const replaced = () => client.getSubscriptionInfo(requestId) !== subscriptionInfo;
           // Deep-clone shared objects so each concurrent callback works on its own copy.
           // Without cloning, _filterSensitiveData's in-place field deletion and afterEvent
           // trigger modifications corrupt the shared state across concurrent subscribers.
@@ -383,15 +428,19 @@ class ParseLiveQueryServer {
               message.currentParseObject,
               client,
               requestId,
-              op
+              op,
+              pointerPermissionChanged ? message.originalParseObject : undefined
             );
             if (matchesCLP === false) {
               return;
             }
-            const [isOriginalMatched, isCurrentMatched] = await Promise.all([
+            const [isOriginalACLMatched, isCurrentMatched] = await Promise.all([
               originalACLCheckingPromise,
               currentACLCheckingPromise,
             ]);
+            // A pointer permission can deny the original object and grant the current one
+            const originalMatchesCLP = matchesCLP?.original !== false;
+            const isOriginalMatched = isOriginalACLMatched && originalMatchesCLP;
             logger.verbose(
               'Original %j | Current %j | Match: %s, %s, %s, %s | Query: %s',
               localOriginalParseObject,
@@ -423,11 +472,12 @@ class ParseLiveQueryServer {
             }
             // A `leave` or `enter` transition can be caused either by the object's
             // query match changing (the subscriber keeps read access) or by the
-            // subscriber's ACL read access being revoked or granted in the same save.
+            // subscriber's read access being revoked or granted in the same save,
+            // through the ACL or a pointer permission.
             // In the access-change case the subscriber is not authorized to read the
             // object state that triggered the transition, so that state must not be
-            // sent over the channel. (CLP read denial is handled earlier by
-            // `_matchesCLP`, which skips the event entirely.)
+            // sent over the channel. (CLP read denial of the current object is handled
+            // earlier by `_matchesCLP`, which skips the event entirely.)
             if (type === 'leave') {
               // The post-update object is readable on a query-mismatch leave but not
               // on an ACL-loss leave. Only send the post-update body when the
@@ -441,18 +491,22 @@ class ParseLiveQueryServer {
               }
             } else if (type === 'enter') {
               // The pre-update object was readable on a query-match-gain enter but not
-              // on an ACL-grant enter. Only send the pre-update body as `original`
+              // on an access-grant enter. Only send the pre-update body as `original`
               // when the subscriber could read the original object.
               const originalReadable = isOriginalSubscriptionMatched
                 ? false
-                : await this._matchesACL(message.originalParseObject.getACL(), client, requestId);
+                : originalMatchesCLP &&
+                  (await this._matchesACL(message.originalParseObject.getACL(), client, requestId));
               if (!originalReadable) {
                 localOriginalParseObject = null;
               }
             }
+            if (replaced()) {
+              return;
+            }
             res = {
               event: type,
-              sessionToken: client.sessionToken,
+              sessionToken: subscriptionInfo?.sessionToken || client.sessionToken,
               object: localCurrentParseObject,
               original: localOriginalParseObject,
               clients: this.clients.size,
@@ -469,7 +523,7 @@ class ParseLiveQueryServer {
               if (res.original) {
                 res.original = Parse.Object.fromJSON(res.original);
               }
-              const auth = await this.getAuthFromClient(client, requestId);
+              const { auth } = await this.getAuthForSessionToken(res.sessionToken);
               if (auth && auth.user) {
                 res.user = auth.user;
               }
@@ -495,15 +549,21 @@ class ParseLiveQueryServer {
               client,
               requestId,
               op,
-              subscription.query
+              subscription.query,
+              authDataReads
             );
+            if (replaced()) {
+              return;
+            }
             const functionName = 'push' + res.event.charAt(0).toUpperCase() + res.event.slice(1);
             if (client[functionName]) {
               client[functionName](requestId, res.object, res.original ?? null);
             }
           } catch (e) {
             const error = resolveError(e);
-            Client.pushError(client.parseWebSocket, error.code, error.message, false, requestId);
+            if (!replaced()) {
+              Client.pushError(client.parseWebSocket, error.code, error.message, false, requestId);
+            }
             logger.error(
               `Failed running afterLiveQueryEvent on class ${className} for event ${res.event} with:\n Error: ` +
                 JSON.stringify(error)
@@ -529,12 +589,14 @@ class ParseLiveQueryServer {
       logger.verbose('Request: %j', requestForLogging);
 
       // Check whether this request is a valid request, return error directly if not
-      if (
+      const validationError =
         !tv4.validate(request, RequestSchema['general']) ||
         !tv4.validate(request, RequestSchema[request.op])
-      ) {
-        Client.pushError(parseWebsocket, 1, tv4.error.message);
-        logger.error('Connect message error %s', tv4.error.message);
+          ? tv4.error.message
+          : uniqueItemsError(request.query);
+      if (validationError) {
+        Client.pushError(parseWebsocket, 1, validationError);
+        logger.error('Connect message error %s', validationError);
         return;
       }
 
@@ -635,6 +697,13 @@ class ParseLiveQueryServer {
     for (const key of Object.keys(where)) {
       const constraint = where[key];
       if (typeof constraint === 'object' && constraint !== null) {
+        // Subqueries of logical operators are checked above
+        if (!['$or', '$and', '$nor'].includes(key) && containsOperation(constraint)) {
+          throw new Parse.Error(
+            Parse.Error.INVALID_QUERY,
+            'Invalid query condition: __op is not allowed'
+          );
+        }
         if (constraint.$regex !== undefined) {
           const regex = constraint.$regex;
           const isRegExpLike =
@@ -661,12 +730,15 @@ class ParseLiveQueryServer {
         }
       }
     }
-    }
+  }
 
-  _isActiveClient(parseWebsocket: any, client: any): boolean {
+  // Whether the client a frame was validated for can still get a subscription. A later connect frame
+  // changes the socket's client ID, but the earlier client keeps its subscriptions.
+  _isActiveClient(parseWebsocket: any, clientId: string, client: any): boolean {
     return (
       !!client &&
-      this.clients.get(parseWebsocket.clientId) === client &&
+      !parseWebsocket._liveQueryDisconnectPromise &&
+      this.clients.get(clientId) === client &&
       (!client.parseWebSocket?.clientId || client.parseWebSocket === parseWebsocket)
     );
   }
@@ -737,12 +809,15 @@ class ParseLiveQueryServer {
     return authPromise;
   }
 
+  // Resolves with false if the pointer permissions deny the object, and with
+  // `{ original: false }` if they grant it but deny the original object
   async _matchesCLP(
     classLevelPermissions?: any,
     object?: any,
     client?: any,
     requestId?: number,
-    op?: string
+    op?: string,
+    original?: any
   ): Promise<any> {
     const subscriptionInfo = client.getSubscriptionInfo(requestId);
     const aclGroup = ['*'];
@@ -781,13 +856,16 @@ class ParseLiveQueryServer {
     // Enforce pointer permissions that validatePermission defers.
     // Returns false to silently skip the event (like ACL), rather than
     // throwing which would push errors to the client and log noise.
-    if (
-      !client.hasMasterKey &&
-      !SchemaController.testPointerPermissions(classLevelPermissions, aclGroup, op, userId, field =>
-        typeof object.get === 'function' ? object.get(field) : object[field]
-      )
-    ) {
+    const matchesPointerPermissions = (parseObject: any) =>
+      client.hasMasterKey ||
+      SchemaController.testPointerPermissions(classLevelPermissions, aclGroup, op, userId, field =>
+        typeof parseObject.get === 'function' ? parseObject.get(field) : parseObject[field]
+      );
+    if (!matchesPointerPermissions(object)) {
       return false;
+    }
+    if (original && !matchesPointerPermissions(original)) {
+      return { original: false };
     }
   }
 
@@ -855,7 +933,8 @@ class ParseLiveQueryServer {
     client?: any,
     requestId?: number,
     op?: string,
-    query?: any
+    query?: any,
+    authDataReads: Map<string, Promise<any>> = new Map()
   ) {
     const subscriptionInfo = client.getSubscriptionInfo(requestId);
     const aclGroup = ['*'];
@@ -923,6 +1002,74 @@ class ParseLiveQueryServer {
     };
     res.object = filter(res.object);
     res.original = filter(res.original);
+    if (!client.hasMasterKey && res.object?.className === '_User') {
+      await this._filterAuthData(res, clientAuth?.user, op, appConfig, authDataReads);
+    }
+  }
+
+  // Replaces the auth data of a user event with the auth data the user itself can read
+  async _filterAuthData(
+    res: any,
+    user: any,
+    op: string,
+    appConfig: any,
+    authDataReads: Map<string, Promise<any>>
+  ) {
+    const isOwn = user?.id && res.object.objectId === user.id;
+    const hasAuthData = !!res.object.authData;
+    delete res.object.authData;
+    if (res.original) {
+      delete res.original.authData;
+    }
+    if (!isOwn) {
+      return;
+    }
+    // Standalone server has no app config
+    if (!hasAuthData || !appConfig) {
+      // After a pending read of the user, so that events keep their order
+      await this.authDataQueue.get(user.id);
+      return;
+    }
+    if (!authDataReads.has(user.id)) {
+      authDataReads.set(user.id, this._queueAuthDataRead(appConfig, user, op));
+    }
+    const authData = await authDataReads.get(user.id);
+    if (authData) {
+      res.object.authData = authData;
+    }
+  }
+
+  // Reads the auth data after the previous read of the user, so that events keep their order
+  _queueAuthDataRead(appConfig: any, user: any, op: string): Promise<any> {
+    const read = (this.authDataQueue.get(user.id) || Promise.resolve())
+      .then(() => this._readAuthData(appConfig, user, op))
+      .catch(e => {
+        logger.error(`Failed reading auth data of user ${user.id}: ${e?.message}`);
+      });
+    this.authDataQueue.set(user.id, read);
+    read.then(() => {
+      if (this.authDataQueue.get(user.id) === read) {
+        this.authDataQueue.delete(user.id);
+      }
+    });
+    return read;
+  }
+
+  // Reads the auth data of a user as the user itself, without find triggers
+  async _readAuthData(appConfig: any, user: any, op: string) {
+    const query = await RestQuery({
+      method: RestQuery.Method.get,
+      config: appConfig,
+      auth: new Auth({ config: appConfig, user }),
+      className: '_User',
+      restWhere: { objectId: user.id },
+      // The event follows a write
+      restOptions: { readPreference: 'PRIMARY' },
+      runBeforeFind: false,
+      runAfterFind: false,
+    });
+    const { results } = await query.execute({ op });
+    return results[0]?.authData;
   }
 
   _getCLPOperation(query: any) {
@@ -974,6 +1121,15 @@ class ParseLiveQueryServer {
       });
   }
 
+  // The auth of a subscribe frame. Remembers the user for the subscription handlers.
+  async _getSubscribeAuth(client: any, requestId: number, sessionToken?: string) {
+    const authResult = await this.getAuthForSessionToken(sessionToken);
+    if (sessionToken) {
+      client._subscriptionLifecycleAuthResults?.get(requestId)?.set(sessionToken, authResult.userId);
+    }
+    return authResult;
+  }
+
   async getAuthFromClient(client: any, requestId: number, sessionToken?: string) {
     const getSessionFromClient = () => {
       const subscriptionInfo = client.getSubscriptionInfo(requestId);
@@ -1001,9 +1157,10 @@ class ParseLiveQueryServer {
     if (!watch) {
       return true;
     }
-    const object = message.currentParseObject;
-    const original = message.originalParseObject;
-    return watch.some(field => !isDeepStrictEqual(object.get(field), original?.get(field)));
+    // Read the attributes once, as the SDK copies all attributes of an object for every `get`
+    const current = message.currentParseObject.attributes;
+    const original = message.originalParseObject?.attributes;
+    return watch.some(field => !isDeepStrictEqual(current[field], original?.[field]));
   }
 
   async _matchesACL(acl: any, client: any, requestId: number): Promise<boolean> {
@@ -1011,24 +1168,12 @@ class ParseLiveQueryServer {
     if (!acl || acl.getPublicReadAccess() || client.hasMasterKey) {
       return true;
     }
-    // Check subscription sessionToken matches ACL first
     const subscriptionInfo = client.getSubscriptionInfo(requestId);
     if (typeof subscriptionInfo === 'undefined') {
       return false;
     }
-
-    const subscriptionToken = subscriptionInfo.sessionToken;
-    const clientSessionToken = client.sessionToken;
-
-    if (await this._verifyACL(acl, subscriptionToken)) {
-      return true;
-    }
-
-    if (await this._verifyACL(acl, clientSessionToken)) {
-      return true;
-    }
-
-    return false;
+    // One user per subscription, the same as for class-level permissions and protected fields
+    return this._verifyACL(acl, subscriptionInfo.sessionToken || client.sessionToken);
   }
 
   async _handleConnect(parseWebsocket: any, request: any): Promise<any> {
@@ -1300,8 +1445,10 @@ class ParseLiveQueryServer {
       logger.error('Can not find this client, make sure you connect to server before subscribing');
       return;
     }
-    const client = this.clients.get(parseWebsocket.clientId);
-    if (!this._isActiveClient(parseWebsocket, client)) {
+    // The validated client; a later connect frame changes the socket's client ID
+    const clientId = parseWebsocket.clientId;
+    const client = this.clients.get(clientId);
+    if (!this._isActiveClient(parseWebsocket, clientId, client)) {
       return;
     }
     const className = request.query.className;
@@ -1315,13 +1462,15 @@ class ParseLiveQueryServer {
     let authCalled = false;
     let clientAuth;
     try {
+      // The session of the subscription's events, not of a subscription it replaces
+      const sessionToken = request.sessionToken || client.sessionToken;
       const appConfig = Config.get(this.config.appId);
       // Enforce the class access rules of a REST find
       enforceRoleSecurity('find', className, { isMaster: client.hasMasterKey }, appConfig);
       const trigger = getTrigger(className, 'beforeSubscribe', Parse.applicationId);
       if (trigger) {
-        const auth = await this.getAuthFromClient(client, request.requestId, request.sessionToken);
-        if (!this._isActiveClient(parseWebsocket, client)) {
+        const { auth } = await this._getSubscribeAuth(client, request.requestId, sessionToken);
+        if (!this._isActiveClient(parseWebsocket, clientId, client)) {
           return;
         }
         authCalled = true;
@@ -1337,19 +1486,15 @@ class ParseLiveQueryServer {
 
         const query = request.query.toJSON();
         request.query = query;
-        if (!this._isActiveClient(parseWebsocket, client)) {
+        if (!this._isActiveClient(parseWebsocket, clientId, client)) {
           return;
         }
       }
 
       if (className === '_Session') {
         if (!authCalled) {
-          const auth = await this.getAuthFromClient(
-            client,
-            request.requestId,
-            request.sessionToken
-          );
-          if (!this._isActiveClient(parseWebsocket, client)) {
+          const { auth } = await this._getSubscribeAuth(client, request.requestId, sessionToken);
+          if (!this._isActiveClient(parseWebsocket, clientId, client)) {
             return;
           }
           clientAuth = auth;
@@ -1411,25 +1556,22 @@ class ParseLiveQueryServer {
       if (!client.hasMasterKey) {
         const rc = appConfig.requestComplexity;
         if (rc && rc.allowRegex === false) {
-          const checkRegex = (where: any) => {
-            if (typeof where !== 'object' || where === null) {
-              return;
+          // True if a $regex key appears anywhere in the value, at any depth
+          const containsRegex = (value: any): boolean => {
+            if (Array.isArray(value)) {
+              return value.some(containsRegex);
             }
-            for (const key of Object.keys(where)) {
-              const constraint = where[key];
-              if (typeof constraint === 'object' && constraint !== null && constraint.$regex !== undefined) {
-                throw new Parse.Error(Parse.Error.INVALID_QUERY, '$regex operator is not allowed');
-              }
+            if (typeof value !== 'object' || value === null) {
+              return false;
             }
-            for (const op of ['$or', '$and', '$nor']) {
-              if (Array.isArray(where[op])) {
-                for (const subQuery of where[op]) {
-                  checkRegex(subQuery);
-                }
-              }
-            }
+            return (
+              value.$regex !== undefined ||
+              Object.keys(value).some(key => containsRegex(value[key]))
+            );
           };
-          checkRegex(request.query.where);
+          if (containsRegex(request.query.where)) {
+            throw new Parse.Error(Parse.Error.INVALID_QUERY, '$regex operator is not allowed');
+          }
         }
       }
 
@@ -1439,11 +1581,7 @@ class ParseLiveQueryServer {
       const op = this._getCLPOperation(request.query);
       const aclGroup = ['*'];
       if (!authCalled) {
-        const auth = await this.getAuthFromClient(
-          client,
-          request.requestId,
-          request.sessionToken
-        );
+        const { auth } = await this._getSubscribeAuth(client, request.requestId, sessionToken);
         authCalled = true;
         clientAuth = auth;
         if (auth && auth.user) {
@@ -1486,14 +1624,19 @@ class ParseLiveQueryServer {
             aclGroup,
             auth
           ) || [];
-        if (protectedFields.length > 0 && request.query.where) {
+        // Stored values of a user that a client cannot read
+        const deniedFields =
+          className === '_User'
+            ? [...protectedFields, 'sessionToken', 'authData']
+            : protectedFields;
+        if (deniedFields.length > 0 && request.query.where) {
           const checkWhere = (where: any) => {
             if (typeof where !== 'object' || where === null) {
               return;
             }
             for (const whereKey of Object.keys(where)) {
               const rootField = whereKey.split('.')[0];
-              if (protectedFields.includes(whereKey) || protectedFields.includes(rootField)) {
+              if (deniedFields.includes(whereKey) || deniedFields.includes(rootField)) {
                 throw new Parse.Error(
                   Parse.Error.OPERATION_FORBIDDEN,
                   'Permission denied'
@@ -1511,10 +1654,10 @@ class ParseLiveQueryServer {
           };
           checkWhere(request.query.where);
         }
-        if (protectedFields.length > 0 && Array.isArray(request.query.watch)) {
+        if (deniedFields.length > 0 && Array.isArray(request.query.watch)) {
           for (const watchField of request.query.watch) {
             const rootField = watchField.split('.')[0];
-            if (protectedFields.includes(watchField) || protectedFields.includes(rootField)) {
+            if (deniedFields.includes(watchField) || deniedFields.includes(rootField)) {
               throw new Parse.Error(
                 Parse.Error.OPERATION_FORBIDDEN,
                 'Permission denied'
@@ -1524,7 +1667,7 @@ class ParseLiveQueryServer {
         }
       }
 
-      // Validate regex patterns in the subscription query
+      // Validate the constraints of the subscription query
       this._validateQueryConstraints(request.query.where);
 
       client._subscriptionLifecycleLocks ??= new Map();
@@ -1549,7 +1692,7 @@ class ParseLiveQueryServer {
       if (pendingRemoval) {
         await pendingRemoval;
       }
-      if (!this._isActiveClient(parseWebsocket, client)) {
+      if (!this._isActiveClient(parseWebsocket, clientId, client)) {
         return;
       }
 
@@ -1562,15 +1705,10 @@ class ParseLiveQueryServer {
       // surviving client metadata and never reaches the orphaned subscription).
       const previousSubscriptionInfo = client.getSubscriptionInfo(request.requestId);
       if (previousSubscriptionInfo) {
-        await this._removeSubscription(
-          client,
-          parseWebsocket.clientId,
-          request.requestId,
-          'query_update'
-        );
+        await this._removeSubscription(client, clientId, request.requestId, 'query_update');
       }
 
-      if (!this._isActiveClient(parseWebsocket, client)) {
+      if (!this._isActiveClient(parseWebsocket, clientId, client)) {
         return;
       }
       // Get subscription from subscriptions, create one if necessary
@@ -1614,7 +1752,7 @@ class ParseLiveQueryServer {
       subscriptionInfoCreated = true;
 
       // Add clientId to subscription
-      subscription.addClientSubscription(parseWebsocket.clientId, request.requestId);
+      subscription.addClientSubscription(clientId, request.requestId);
 
       subscriptionInfo.subscribePromise = (async () => {
         const subscriptionHandlers = this.config.subscriptionHandlers?.[className];
@@ -1627,7 +1765,7 @@ class ParseLiveQueryServer {
         await this._runSubscriptionHandler(
           'subscribe',
           client,
-          parseWebsocket.clientId,
+          clientId,
           request.requestId,
           subscriptionInfo
         );
@@ -1642,7 +1780,7 @@ class ParseLiveQueryServer {
         subscriptionInfo.subscribeFailed = true;
         await this._removeSubscription(
           client,
-          parseWebsocket.clientId,
+          clientId,
           request.requestId,
           'subscribe_rollback',
           false,
@@ -1651,15 +1789,13 @@ class ParseLiveQueryServer {
         throw error;
       }
 
-      if (subscriptionInfo.ended || !this._isActiveClient(parseWebsocket, client)) {
+      if (subscriptionInfo.ended || !this._isActiveClient(parseWebsocket, clientId, client)) {
         return;
       }
       subscriptionInfo.subscribeEventEmitted = true;
       client.pushSubscribe(request.requestId);
 
-      logger.verbose(
-        `Create client ${parseWebsocket.clientId} new subscription: ${request.requestId}`
-      );
+      logger.verbose(`Create client ${clientId} new subscription: ${request.requestId}`);
       logger.verbose('Current client number: %d', this.clients.size);
       runLiveQueryEventHandlers({
         client,
@@ -1672,7 +1808,7 @@ class ParseLiveQueryServer {
       });
     } catch (e) {
       const error = resolveError(e);
-      if (this._isActiveClient(parseWebsocket, client)) {
+      if (this._isActiveClient(parseWebsocket, clientId, client)) {
         Client.pushError(parseWebsocket, error.code, error.message, false, request.requestId);
       }
       logger.error(
@@ -1744,6 +1880,17 @@ class ParseLiveQueryServer {
 
     return this._removeSubscription(client, parseWebsocket.clientId, requestId, reason, notifyClient);
   }
+}
+
+// True if a value or a value nested in it has an `__op` key
+function containsOperation(value: any): boolean {
+  if (Array.isArray(value)) {
+    return value.some(containsOperation);
+  }
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  return value.__op !== undefined || Object.keys(value).some(key => containsOperation(value[key]));
 }
 
 export { ParseLiveQueryServer };
