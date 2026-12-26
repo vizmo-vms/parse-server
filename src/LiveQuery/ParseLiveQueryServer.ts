@@ -643,8 +643,16 @@ class ParseLiveQueryServer {
     }
     parseWebsocket._liveQueryDisconnectPromise = (async () => {
       logger.info(`Client disconnect: ${parseWebsocket.clientId}`);
-      const clientId = parseWebsocket.clientId;
-      if (!this.clients.has(clientId)) {
+      // Each connect frame adds a client, and the earlier ones keep their subscriptions
+      const clients = new Map<string, any>();
+      for (const id of [...(parseWebsocket._liveQueryClientIds || []), parseWebsocket.clientId]) {
+        if (this.clients.has(id)) {
+          clients.set(id, this.clients.get(id));
+          this.clients.delete(id);
+        }
+      }
+      if (clients.size === 0) {
+        const clientId = parseWebsocket.clientId;
         runLiveQueryEventHandlers({
           event: 'ws_disconnect_error',
           clients: this.clients.size,
@@ -655,17 +663,20 @@ class ParseLiveQueryServer {
         return;
       }
 
-      const client = this.clients.get(clientId);
-      this.clients.delete(clientId);
       await Promise.all(
-        Array.from(client.subscriptionInfos.keys() as Iterable<number>).map(requestId =>
-          this._removeSubscription(client, clientId, requestId, reason)
+        Array.from(clients).flatMap(([clientId, client]) =>
+          Array.from(client.subscriptionInfos.keys() as Iterable<number>).map(requestId =>
+            this._removeSubscription(client, clientId, requestId, reason)
+          )
         )
       );
       await Promise.all(
-        Array.from(client._subscriptionRemovalPromises?.values() || [])
+        Array.from(clients.values()).flatMap(client =>
+          Array.from(client._subscriptionRemovalPromises?.values() || [])
+        )
       );
 
+      const client = Array.from(clients.values()).pop();
       logger.verbose('Current clients %d', this.clients.size);
       logger.verbose('Current subscriptions %d', this.subscriptions.size);
       runLiveQueryEventHandlers({
@@ -737,7 +748,6 @@ class ParseLiveQueryServer {
   _isActiveClient(parseWebsocket: any, clientId: string, client: any): boolean {
     return (
       !!client &&
-      !parseWebsocket._liveQueryDisconnectPromise &&
       this.clients.get(clientId) === client &&
       (!client.parseWebSocket?.clientId || client.parseWebSocket === parseWebsocket)
     );
@@ -1210,7 +1220,13 @@ class ParseLiveQueryServer {
         }
         await runTrigger(trigger, `beforeConnect.@Connect`, req, auth);
       }
+      if (parseWebsocket._liveQueryDisconnectPromise) {
+        // The socket closed while the trigger ran, and nothing would remove the client again
+        return;
+      }
       parseWebsocket.clientId = clientId;
+      parseWebsocket._liveQueryClientIds ??= new Set();
+      parseWebsocket._liveQueryClientIds.add(clientId);
       this.clients.set(parseWebsocket.clientId, client);
       logger.info(`Create new client: ${parseWebsocket.clientId}`);
       client.pushConnect();
@@ -1253,29 +1269,15 @@ class ParseLiveQueryServer {
     if (subscriptionInfo.userIdResolved) {
       return subscriptionInfo.userId;
     }
-    const sessionTokens = [subscriptionInfo.sessionToken, client.sessionToken];
-    const attemptedTokens = new Set();
+    // One user per subscription, the same as for class-level permissions, ACLs and protected fields
+    const sessionToken = subscriptionInfo.sessionToken || client.sessionToken;
     const lifecycleAuthResults = subscriptionInfo.lifecycleAuthResults;
     let userId;
-    for (const sessionToken of sessionTokens) {
-      if (!sessionToken || attemptedTokens.has(sessionToken)) {
-        continue;
-      }
-      attemptedTokens.add(sessionToken);
-      if (lifecycleAuthResults?.has(sessionToken)) {
-        userId = lifecycleAuthResults.get(sessionToken);
-        if (userId) {
-          break;
-        }
-        continue;
-      }
+    if (lifecycleAuthResults?.has(sessionToken)) {
+      userId = lifecycleAuthResults.get(sessionToken);
+    } else if (sessionToken) {
       try {
-        const auth = await this.getAuthForSessionToken(sessionToken);
-        lifecycleAuthResults?.set(sessionToken, auth.userId);
-        if (auth.userId) {
-          userId = auth.userId;
-          break;
-        }
+        userId = (await this.getAuthForSessionToken(sessionToken)).userId;
       } catch (error) {
         logger.verbose('Could not resolve subscription lifecycle user identity');
       }

@@ -17264,6 +17264,36 @@ describe('Vulnerabilities', () => {
         await expectRejected(objectId, { 'list.length.x': largestIndex + 1 }, 'list.length.x');
       });
 
+      // Values that no array can have as its length; assigning one throws
+      for (const value of [-1, 1.5, 'abc', {}, { toString: 'x' }]) {
+        for (const [setup, prepare] of Object.entries(setups)) {
+          it_only_db('mongo')(
+            `creates an object with ${JSON.stringify(value)} as the length of an array of the request when the class has ${setup}`,
+            async () => {
+              const seen = await prepare();
+              const response = await send('POST', '/classes/Item', {
+                'f.list': [1],
+                'f.list.length': value,
+              });
+              expect(response.status).toBe(201);
+              await waitFor(seen);
+              expect(seen.length).toBe(1);
+              expect(seen[0].f.list).toEqual([1]);
+            }
+          );
+        }
+
+        it(`leaves out ${JSON.stringify(value)} as the length of an array in an update when the class has a beforeSave trigger`, async () => {
+          Parse.Cloud.beforeSave('Item', () => {});
+          const objectId = await create({ list: [1, 2], g: { list: [1, 2] } });
+          for (const key of ['list.length', 'g.list.length']) {
+            expect((await update(objectId, { [key]: value })).status).toBe(200);
+          }
+          const { list, g } = await stored(objectId);
+          expect({ list, g }).toEqual({ list: [1, 2], g: { list: [1, 2] } });
+        });
+      }
+
       it('rejects a length that skips more than 10,000 positions', async () => {
         Parse.Cloud.beforeSave('Item', () => {});
         const objectId = await create({ list: [1, 2, 3] });

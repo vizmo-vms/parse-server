@@ -667,7 +667,7 @@ describe('ParseLiveQueryServer', function () {
     ]);
   });
 
-  it('falls back to the connection token when the subscription token has no user', async () => {
+  it('does not fall back to the connection token when the subscription token has no user', async () => {
     const onSubscribe = jasmine.createSpy('onSubscribe');
     const parseLiveQueryServer = new ParseLiveQueryServer(
       {},
@@ -680,20 +680,18 @@ describe('ParseLiveQueryServer', function () {
       .and.callFake(sessionToken =>
         Promise.resolve(sessionToken === 'connection-session-token' ? { userId: 'connection-user' } : {})
       );
+    const subscribe = request =>
+      parseLiveQueryServer._handleSubscribe(
+        { clientId },
+        { query: { className: 'TestObject', where: {} }, ...request }
+      );
 
-    await parseLiveQueryServer._handleSubscribe(
-      { clientId },
-      {
-        requestId: 7,
-        sessionToken: 'unresolved-subscription-token',
-        query: { className: 'TestObject', where: {} },
-      }
-    );
+    await subscribe({ requestId: 7, sessionToken: 'unresolved-subscription-token' });
+    await subscribe({ requestId: 8 });
 
-    expect(onSubscribe.calls.first().args[0].userId).toBe('connection-user');
-    expect(parseLiveQueryServer.getAuthForSessionToken.calls.allArgs()).toEqual([
-      ['unresolved-subscription-token'],
-      ['connection-session-token'],
+    expect(onSubscribe.calls.allArgs().map(([event]) => event.userId)).toEqual([
+      undefined,
+      'connection-user',
     ]);
   });
 
@@ -816,6 +814,112 @@ describe('ParseLiveQueryServer', function () {
     const legacyEvents = legacyHandler.calls.allArgs().map(([event]) => event.event);
     expect(legacyEvents).not.toContain('subscribe');
     expect(legacyEvents).not.toContain('unsubscribe');
+  });
+
+  // Sends a connect frame; the mocked client gets a working subscription list
+  async function connect(parseLiveQueryServer, parseWebSocket) {
+    await parseLiveQueryServer._handleConnect(parseWebSocket, {});
+    const { clientId } = parseWebSocket;
+    const { pushConnect } = parseLiveQueryServer.clients.get(clientId);
+    expect(pushConnect).toHaveBeenCalledTimes(1);
+    return addMockClient(parseLiveQueryServer, clientId, undefined, undefined, parseWebSocket);
+  }
+
+  for (const end of ['the socket closes', 'the server shuts down']) {
+    it(`ends the subscriptions of every client of a socket that connected twice when ${end}`, async () => {
+      const onUnsubscribe = jasmine.createSpy('onUnsubscribe');
+      const parseLiveQueryServer = new ParseLiveQueryServer(
+        {},
+        { subscriptionHandlers: { TestObject: { onUnsubscribe } } }
+      );
+      const parseWebSocket = {};
+      const clientIds = [];
+      for (const requestId of [7, 8]) {
+        await connect(parseLiveQueryServer, parseWebSocket);
+        clientIds.push(parseWebSocket.clientId);
+        await parseLiveQueryServer._handleSubscribe(parseWebSocket, {
+          requestId,
+          query: { className: 'TestObject', where: {} },
+        });
+      }
+      expect(new Set(clientIds).size).toBe(2);
+      expect(parseLiveQueryServer.clients.size).toBe(2);
+
+      const reason = end === 'the socket closes' ? 'socket_close' : 'server_shutdown';
+      if (reason === 'socket_close') {
+        await parseLiveQueryServer._handleDisconnect(parseWebSocket, reason);
+      } else {
+        await parseLiveQueryServer.shutdown();
+      }
+
+      expect(
+        onUnsubscribe.calls.allArgs().map(([event]) => [event.clientId, event.requestId, event.reason])
+      ).toEqual([
+        [clientIds[0], 7, reason],
+        [clientIds[1], 8, reason],
+      ]);
+      expect(parseLiveQueryServer.clients.size).toBe(0);
+      expect(parseLiveQueryServer.subscriptions.size).toBe(0);
+    });
+  }
+
+  it('ends a pending subscription of the earlier client when a socket that connected twice closes', async () => {
+    let resolveOnSubscribe;
+    let signalSubscribeStarted;
+    const subscribeStarted = new Promise(resolve => (signalSubscribeStarted = resolve));
+    const onUnsubscribe = jasmine.createSpy('onUnsubscribe');
+    const parseLiveQueryServer = new ParseLiveQueryServer(
+      {},
+      {
+        subscriptionHandlers: {
+          TestObject: {
+            onSubscribe: () => {
+              signalSubscribeStarted();
+              return new Promise(resolve => (resolveOnSubscribe = resolve));
+            },
+            onUnsubscribe,
+          },
+        },
+      }
+    );
+    const parseWebSocket = {};
+    const client = await connect(parseLiveQueryServer, parseWebSocket);
+    const clientId = parseWebSocket.clientId;
+    const subscribePromise = parseLiveQueryServer._handleSubscribe(parseWebSocket, {
+      requestId: 7,
+      query: { className: 'TestObject', where: {} },
+    });
+    await subscribeStarted;
+    await connect(parseLiveQueryServer, parseWebSocket);
+    const disconnectPromise = parseLiveQueryServer._handleDisconnect(parseWebSocket, 'socket_close');
+    resolveOnSubscribe();
+    await Promise.all([subscribePromise, disconnectPromise]);
+
+    expect(onUnsubscribe).toHaveBeenCalledTimes(1);
+    expect(onUnsubscribe.calls.first().args[0].clientId).toBe(clientId);
+    expect(client.pushSubscribe).not.toHaveBeenCalled();
+    expect(parseLiveQueryServer.clients.size).toBe(0);
+    expect(parseLiveQueryServer.subscriptions.size).toBe(0);
+  });
+
+  it('adds no client when the socket closes while beforeConnect runs', async () => {
+    let resolveBeforeConnect;
+    const triggerStarted = new Promise(signal => {
+      Parse.Cloud.beforeConnect(() => {
+        signal();
+        return new Promise(resolve => (resolveBeforeConnect = resolve));
+      });
+    });
+    const parseLiveQueryServer = new ParseLiveQueryServer({});
+    const parseWebSocket = {};
+    const connectPromise = parseLiveQueryServer._handleConnect(parseWebSocket, {});
+    await triggerStarted;
+    await parseLiveQueryServer._handleDisconnect(parseWebSocket, 'socket_close');
+    resolveBeforeConnect();
+    await connectPromise;
+
+    expect(parseLiveQueryServer.clients.size).toBe(0);
+    expect(parseWebSocket.clientId).toBeUndefined();
   });
 
   it('orders duplicate request subscription replacement after pending lifecycle work', async () => {

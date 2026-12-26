@@ -2783,10 +2783,23 @@ const keysSkippedInEstimate = ['__proto__', 'constructor', 'prototype'];
 // A counter of the array positions that the keys of a trigger object skip
 const newGrowth = ({ written, rejects }) => ({ skipped: 0, written, rejects });
 
+// Whether the value can be the length of an array; assigning any other value throws
+const isArrayLength = value => {
+  try {
+    [].length = value;
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 // Counts the array positions that setting the key skips. Returns whether the key can be
 // set: too many positions are an error where the write can be rejected, and leave the
-// key out elsewhere.
+// key out elsewhere, as does a value that an array cannot have as its length.
 const countSkippedPositions = (container, key, value, growth, dotNotationKey) => {
+  if (key === 'length' && Array.isArray(container) && !isArrayLength(value)) {
+    return false;
+  }
   const skipped = Utils.skippedArrayPositions(container, key, value);
   if (growth.skipped + skipped > maxSkippedArrayPositions) {
     if (growth.rejects) {
